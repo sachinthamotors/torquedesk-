@@ -1,0 +1,1066 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { createAppServer, initializeDatabase } from "../server.mjs";
+import "../tax-rules.js";
+
+const { calculateTaxLines, allocateReturnedAmount } = globalThis.TorqueDeskTax;
+
+const OWNER_PASSWORD = "test-owner-password-123";
+let temporaryDirectory;
+let app;
+let baseUrl;
+let ownerToken;
+
+test.before(async () => {
+  temporaryDirectory = await mkdtemp(join(tmpdir(), "torquedesk-"));
+  app = createAppServer({
+    dbPath: join(temporaryDirectory, "test.sqlite3"),
+    adminPassword: OWNER_PASSWORD
+  });
+  await new Promise(resolve => app.server.listen(0, "127.0.0.1", resolve));
+  baseUrl = "http://127.0.0.1:" + app.server.address().port;
+  const login = await request("POST", "/api/login", { username: "owner", password: OWNER_PASSWORD });
+  ownerToken = login.body.token;
+  const fixtures = await request("POST", "/api/sync", {
+    events: [
+      {
+        eventId: "event-test-product-p1",
+        type: "product.create",
+        payload: {
+          id: "p1", name: "Engine Oil 10W30", sku: "TEST-EO-10W30", barcode: "",
+          category: "TVS Genuine", rack: "A-01", stock: 18, minStock: 8, cost: 410, price: 520,
+          taxCode: "", taxPercent: 0
+        }
+      },
+      {
+        eventId: "event-test-product-p6",
+        type: "product.create",
+        payload: {
+          id: "p6", name: "Air Filter Element", sku: "TEST-AF-3015", barcode: "",
+          category: "TVS Genuine", rack: "A-03", stock: 0, minStock: 5, cost: 115, price: 185,
+          taxCode: "", taxPercent: 0
+        }
+      }
+    ]
+  }, ownerToken);
+  assert.equal(fixtures.body.rejected.length, 0);
+});
+
+test.after(async () => {
+  if (app) await new Promise(resolve => app.server.close(resolve));
+  if (temporaryDirectory) await rm(temporaryDirectory, { recursive: true, force: true });
+});
+
+async function request(method, path, body, token) {
+  const response = await fetch(baseUrl + path, {
+    method,
+    headers: {
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(token ? { Authorization: "Bearer " + token } : {})
+    },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+function saleEvent(eventId, saleId, productId = "p1", quantity = 2, price = 520) {
+  return {
+    eventId,
+    type: "sale",
+    payload: {
+      id: saleId,
+      customer: "Offline counter sale",
+      method: "Cash",
+      date: 1766577600000,
+      total: quantity * price,
+      items: [{ productId, quantity, price }]
+    }
+  };
+}
+
+test("sync is authenticated", async () => {
+  const result = await request("POST", "/api/sync", { events: [saleEvent("event-unauth-01", "sale-unauth")] });
+  assert.equal(result.status, 401);
+});
+
+test("tax calculations preserve inclusive, exclusive and disabled totals", () => {
+  assert.deepEqual(calculateTaxLines([{ amount: 520, taxPercent: 18 }], "inclusive"), {
+    subtotal: 441, taxTotal: 79, total: 520,
+    items: [{ subtotal: 441, taxAmount: 79, total: 520 }]
+  });
+  assert.deepEqual(calculateTaxLines([{ amount: 520, taxPercent: 18 }], "exclusive"), {
+    subtotal: 520, taxTotal: 94, total: 614,
+    items: [{ subtotal: 520, taxAmount: 94, total: 614 }]
+  });
+  assert.equal(calculateTaxLines([{ amount: 520, taxPercent: 18 }], "disabled").total, 520);
+  assert.equal(allocateReturnedAmount(159, 3, 0, 0, 1) +
+    allocateReturnedAmount(159, 3, 1, 53, 1) +
+    allocateReturnedAmount(159, 3, 2, 106, 1), 159);
+});
+
+test("server does not expose implementation source as static assets", async () => {
+  const index = await fetch(baseUrl + "/");
+  const source = await fetch(baseUrl + "/server.mjs");
+  const inventory = await fetch(baseUrl + "/inventory-data.js");
+  const taxRules = await fetch(baseUrl + "/tax-rules.js");
+  const scanner = await fetch(baseUrl + "/barcode-detector-ponyfill.js");
+  const scannerWasm = await fetch(baseUrl + "/zxing_reader.wasm");
+  assert.equal(index.status, 200);
+  assert.equal(source.status, 404);
+  assert.equal(inventory.status, 200);
+  assert.equal(taxRules.status, 200);
+  assert.match(await taxRules.text(), /calculateTaxLines/);
+  assert.match(index.headers.get("content-security-policy"), /'wasm-unsafe-eval'/);
+  assert.equal(scanner.status, 200);
+  assert.match(await scanner.text(), /BarcodeDetectionAPI/);
+  assert.equal(scannerWasm.status, 200);
+  assert.match(scannerWasm.headers.get("content-type"), /application\/wasm/);
+  assert.ok((await scannerWasm.arrayBuffer()).byteLength > 0);
+});
+
+test("APP serves an installable PWA entry point and keeps private files hidden", async () => {
+  const entry = await fetch(baseUrl + "/APP/");
+  const manifestResponse = await fetch(baseUrl + "/APP/manifest.webmanifest");
+  const appScript = await fetch(baseUrl + "/app.js");
+  const icon = await fetch(baseUrl + "/APP/icon.svg");
+  const androidIcon = await fetch(baseUrl + "/APP/icon-192.png");
+  const largeAndroidIcon = await fetch(baseUrl + "/APP/icon-512.png");
+  const privateSource = await fetch(baseUrl + "/APP/server.mjs");
+  assert.equal(entry.status, 200);
+  assert.match(await entry.text(), /href="\/APP\/manifest\.webmanifest"/);
+  assert.equal(appScript.status, 200);
+  assert.match(await appScript.text(), /new URL\("\/zxing_reader\.wasm", document\.baseURI\)/);
+  assert.equal(manifestResponse.status, 200);
+  assert.match(manifestResponse.headers.get("content-type"), /application\/manifest\+json/);
+  assert.deepEqual(await manifestResponse.json(), {
+    id: "/APP/",
+    name: "TorqueDesk",
+    short_name: "TorqueDesk",
+    description: "Installable mobile app for TorqueDesk dealer operations.",
+    start_url: "/APP/",
+    scope: "/",
+    display: "standalone",
+    background_color: "#f5f6f8",
+    theme_color: "#f5f6f8",
+    icons: [
+      { src: "/APP/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+      { src: "/APP/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
+      { src: "/APP/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "maskable" }
+    ]
+  });
+  assert.equal(icon.status, 200);
+  assert.match(androidIcon.headers.get("content-type"), /image\/png/);
+  assert.ok((await androidIcon.arrayBuffer()).byteLength > 0);
+  assert.match(largeAndroidIcon.headers.get("content-type"), /image\/png/);
+  assert.ok((await largeAndroidIcon.arrayBuffer()).byteLength > 0);
+  assert.equal(privateSource.status, 404);
+});
+
+test("workbook inventory is loaded with unique SKUs and cost-matched LKR selling prices", async () => {
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  const imported = bootstrap.body.products.filter(product => product.id.startsWith("report-p201-"));
+  assert.equal(imported.length, 174);
+  assert.equal(imported.reduce((sum, product) => sum + product.stock, 0), 602);
+  assert.equal(imported.reduce((sum, product) => sum + product.stock * product.cost, 0), 1541808);
+  assert.equal(imported.every(product => product.price === product.cost), true);
+  assert.equal(imported.every(product => product.minStock === 0), true);
+  assert.deepEqual(new Set(imported.map(product => product.taxPercent)), new Set([18, 28]));
+  const mergedSku = imported.find(product => product.sku === "KL2200705DB");
+  assert.equal(mergedSku.stock, 3);
+  assert.equal(mergedSku.cost, 8450);
+  assert.equal(mergedSku.price, 8450);
+  assert.equal(mergedSku.taxCode, "0");
+
+  const costPriceSale = saleEvent("event-cost-price-sale-001", "sale-cost-price-001", "report-p201-1110020", 1, 2000);
+  const sold = await request("POST", "/api/sync", { events: [costPriceSale] }, ownerToken);
+  assert.deepEqual(sold.body.synced, [costPriceSale.eventId]);
+  assert.equal(sold.body.stocks["report-p201-1110020"], 13);
+});
+
+test("startup fills zero prices on previously imported rows from their cost", async () => {
+  const imported = globalThis.TORQUEDESK_IMPORT_PRODUCTS.find(product => product.sku === "1110020");
+  const legacyPath = join(temporaryDirectory, "legacy.sqlite3");
+  initializeDatabase(legacyPath, OWNER_PASSWORD, [{ ...imported, price: 0 }]);
+  initializeDatabase(legacyPath, OWNER_PASSWORD, [imported]);
+  const db = new DatabaseSync(legacyPath);
+  try {
+    const row = db.prepare("SELECT cost,price FROM products WHERE sku=?").get(imported.sku);
+    assert.equal(row.price, row.cost);
+  } finally {
+    db.close();
+  }
+});
+
+test("barcode and QR values sync to parts and duplicate codes are rejected", async () => {
+  const firstProduct = "report-p201-1110020";
+  const codeUpdate = {
+    eventId: "event-code-assign-0001",
+    type: "product.barcode.update",
+    payload: { id: firstProduct, barcode: "QR-PART-1110020" }
+  };
+  const saved = await request("POST", "/api/sync", { events: [codeUpdate] }, ownerToken);
+  assert.deepEqual(saved.body.synced, [codeUpdate.eventId]);
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(bootstrap.body.products.find(product => product.id === firstProduct).barcode, "QR-PART-1110020");
+
+  const duplicate = {
+    eventId: "event-code-duplicate-0001",
+    type: "product.barcode.update",
+    payload: { id: "report-p201-k160240", barcode: "qr-part-1110020" }
+  };
+  const rejected = await request("POST", "/api/sync", { events: [duplicate] }, ownerToken);
+  assert.equal(rejected.body.rejected[0].error, "That barcode or QR value is already assigned to another part.");
+  assert.equal(rejected.body.synced.length, 0);
+});
+
+test("new unpriced parts cannot be sold; setting a price enables POS sync", async () => {
+  const productId = "p-unpriced";
+  const created = await request("POST", "/api/sync", {
+    events: [{
+      eventId: "event-unpriced-product-0001",
+      type: "product.create",
+      payload: {
+        id: productId, name: "Unpriced test part", sku: "TEST-UNPRICED", barcode: "",
+        category: "Other", rack: "Z-01", stock: 2, minStock: 0, cost: 100, price: 0,
+        taxCode: "", taxPercent: 0
+      }
+    }]
+  }, ownerToken);
+  assert.deepEqual(created.body.synced, ["event-unpriced-product-0001"]);
+  const unpriced = saleEvent("event-unpriced-sale-0001", "sale-unpriced-0001", productId, 1, 0);
+  const blocked = await request("POST", "/api/sync", { events: [unpriced] }, ownerToken);
+  assert.equal(blocked.body.rejected[0].error, "Part does not have a selling price yet.");
+  assert.equal(blocked.body.stocks[productId], 2);
+
+  const priceUpdate = {
+    eventId: "event-price-update-0001",
+    type: "product.price.update",
+    payload: { id: productId, price: 100 }
+  };
+  const updated = await request("POST", "/api/sync", { events: [priceUpdate] }, ownerToken);
+  assert.deepEqual(updated.body.synced, [priceUpdate.eventId]);
+  const sale = saleEvent("event-priced-sale-0001", "sale-priced-0001", productId, 1, 100);
+  const sold = await request("POST", "/api/sync", { events: [sale] }, ownerToken);
+  assert.deepEqual(sold.body.synced, [sale.eventId]);
+  assert.equal(sold.body.stocks[productId], 1);
+});
+
+test("sale sync is idempotent and decrements stock once", async () => {
+  const event = saleEvent("event-sync-0001", "sale-sync-0001");
+  const first = await request("POST", "/api/sync", { events: [event] }, ownerToken);
+  const second = await request("POST", "/api/sync", { events: [event] }, ownerToken);
+  assert.deepEqual(first.body.synced, [event.eventId]);
+  assert.deepEqual(second.body.synced, [event.eventId]);
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(bootstrap.body.products.find(product => product.id === "p1").stock, 16);
+});
+
+test("sale sync rejects a client price that differs from the server catalog", async () => {
+  const event = saleEvent("event-price-0001", "sale-price-0001", "p1", 1, 1);
+  const response = await request("POST", "/api/sync", { events: [event] }, ownerToken);
+  assert.equal(response.body.rejected[0].error, "Part price changed; review the sale before syncing.");
+  assert.equal(response.body.synced.length, 0);
+  assert.equal(response.body.stocks.p1, 16);
+});
+
+test("offline oversell is accepted and reported for reconciliation", async () => {
+  const event = saleEvent("event-conflict-0001", "sale-conflict-0001", "p6", 1, 185);
+  const response = await request("POST", "/api/sync", { events: [event] }, ownerToken);
+  assert.deepEqual(response.body.synced, [event.eventId]);
+  assert.equal(response.body.conflicts[0].available, 0);
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(bootstrap.body.conflicts.length, 1);
+  assert.equal(bootstrap.body.products.find(product => product.id === "p6").stock, 0);
+  const conflictId = response.body.conflicts[0].id;
+  const resolvedEvent = {
+    eventId: "event-resolve-0001",
+    type: "stock.conflict.resolve",
+    payload: { conflictId, physicalCount: 4 }
+  };
+  const resolved = await request("POST", "/api/sync", { events: [resolvedEvent] }, ownerToken);
+  assert.deepEqual(resolved.body.synced, [resolvedEvent.eventId]);
+  const afterResolution = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(afterResolution.body.conflicts.length, 0);
+  assert.equal(afterResolution.body.products.find(product => product.id === "p6").stock, 4);
+});
+
+test("invalid events roll back without blocking valid events in the same batch", async () => {
+  const invalid = saleEvent("event-invalid-0001", "sale-invalid-0001");
+  invalid.payload.items[0].quantity = -1;
+  const valid = saleEvent("event-valid-0001", "sale-valid-0001");
+  const response = await request("POST", "/api/sync", { events: [invalid, valid] }, ownerToken);
+  assert.deepEqual(response.body.synced, [valid.eventId]);
+  assert.equal(response.body.rejected.length, 1);
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(bootstrap.body.products.find(product => product.id === "p1").stock, 14);
+});
+
+test("role permissions prevent a storekeeper from syncing counter sales", async () => {
+  const create = await request("POST", "/api/users", {
+    username: "stockroom",
+    displayName: "Storekeeper",
+    role: "storekeeper",
+    password: "test-storekeeper-password-123"
+  }, ownerToken);
+  assert.equal(create.status, 201);
+  const login = await request("POST", "/api/login", {
+    username: "stockroom",
+    password: "test-storekeeper-password-123"
+  });
+  const result = await request("POST", "/api/sync", {
+    events: [saleEvent("event-store-0001", "sale-store-0001")]
+  }, login.body.token);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.synced.length, 0);
+  assert.match(result.body.rejected[0].error, /role cannot sync/);
+});
+
+test("cashiers receive POS stock and prices without supplier cost fields", async () => {
+  await request("POST", "/api/users", {
+    username: "cashier-view",
+    displayName: "Cashier View",
+    role: "cashier",
+    password: "test-cashier-password-123"
+  }, ownerToken);
+  const login = await request("POST", "/api/login", {
+    username: "cashier-view",
+    password: "test-cashier-password-123"
+  });
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, login.body.token);
+  const product = bootstrap.body.products.find(item => item.id === "p1");
+  assert.equal(product.price, 520);
+  assert.equal(Object.hasOwn(product, "cost"), false);
+  assert.equal(Object.hasOwn(product, "rack"), false);
+});
+
+test("storekeepers can sync inventory creation and stock adjustments", async () => {
+  const create = await request("POST", "/api/users", {
+    username: "stockroom-2",
+    displayName: "Storekeeper Two",
+    role: "storekeeper",
+    password: "test-storekeeper-password-456"
+  }, ownerToken);
+  const login = await request("POST", "/api/login", {
+    username: "stockroom-2",
+    password: "test-storekeeper-password-456"
+  });
+  const product = {
+    id: "p-test-1",
+    name: "Test part",
+    sku: "TEST-PART-1",
+    barcode: "",
+    category: "Other",
+    rack: "Z-01",
+    stock: 3,
+    minStock: 1,
+    cost: 100,
+    price: 150
+  };
+  const events = [
+    { eventId: "event-product-0001", type: "product.create", payload: product },
+    { eventId: "event-stock-0001", type: "stock.adjust", payload: { productId: "p-test-1", change: 2, reason: "Supplier delivery", note: "" } }
+  ];
+  const synced = await request("POST", "/api/sync", { events }, login.body.token);
+  assert.deepEqual(synced.body.synced, events.map(event => event.eventId));
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(bootstrap.body.products.find(item => item.id === "p-test-1").stock, 5);
+});
+
+test("supervisors create jobs and assigned mechanics advance their status", async () => {
+  await request("POST", "/api/users", {
+    username: "service-supervisor",
+    displayName: "Service Supervisor",
+    role: "supervisor",
+    password: "test-supervisor-password-123"
+  }, ownerToken);
+  const supervisor = await request("POST", "/api/login", {
+    username: "service-supervisor",
+    password: "test-supervisor-password-123"
+  });
+  const supervisorBootstrap = await request("GET", "/api/bootstrap", undefined, supervisor.body.token);
+  const supervisorProduct = supervisorBootstrap.body.products.find(product => product.id === "p1");
+  assert.ok(supervisorProduct);
+  assert.equal(Object.hasOwn(supervisorProduct, "cost"), false);
+  assert.equal(supervisorBootstrap.body.sales.length, 0);
+  const job = {
+    id: "J-test-0001",
+    customer: "Test Customer",
+    phone: "9000000000",
+    vehicle: "TVS Test",
+    registration: "TN00ZZ0000",
+    concern: "Periodic service",
+    mechanic: "Mechanic One",
+    estimate: 750,
+    createdAt: Date.now(),
+    dueAt: Date.now() + 86400000
+  };
+  const created = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-job-create-01", type: "job.create", payload: job }]
+  }, supervisor.body.token);
+  assert.deepEqual(created.body.synced, ["event-job-create-01"]);
+
+  await request("POST", "/api/users", {
+    username: "mechanic-one",
+    displayName: "Mechanic One",
+    role: "mechanic",
+    password: "test-mechanic-password-123"
+  }, ownerToken);
+  const mechanic = await request("POST", "/api/login", {
+    username: "mechanic-one",
+    password: "test-mechanic-password-123"
+  });
+  const advanced = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-job-status-01", type: "job.status", payload: { id: job.id, status: "In Progress" } }]
+  }, mechanic.body.token);
+  assert.deepEqual(advanced.body.synced, ["event-job-status-01"]);
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(bootstrap.body.jobs[0].status, "In Progress");
+  assert.equal(supervisorBootstrap.body.jobs.length, 0);
+});
+
+test("service menu prices calculate and persist itemized job estimates", async () => {
+  const unauthenticated = await request("GET", "/api/service-items");
+  assert.equal(unauthenticated.status, 401);
+
+  const initialMenu = await request("GET", "/api/service-items", undefined, ownerToken);
+  assert.equal(initialMenu.status, 200);
+  const periodicService = initialMenu.body.items.find(item => item.id === "service-periodic");
+  assert.equal(periodicService.unitPrice, null);
+
+  const savedMenu = await request("POST", "/api/service-items", {
+    items: [{ id: periodicService.id, name: periodicService.name, unitPrice: 2750 }],
+    newItem: { name: "Custom service check", unitPrice: 900 }
+  }, ownerToken);
+  assert.equal(savedMenu.status, 200);
+  const pricedItem = savedMenu.body.items.find(item => item.id === periodicService.id);
+  assert.equal(pricedItem.unitPrice, 2750);
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(bootstrap.body.serviceItems.find(item => item.id === pricedItem.id).unitPrice, 2750);
+
+  const job = {
+    id: "J-priced-estimate-01",
+    customer: "Estimate Customer",
+    phone: "0771112222",
+    vehicle: "TVS Apache RTR",
+    registration: "WP EST 1234",
+    concern: "Periodic service — requested brake check",
+    mechanic: "Mechanic One",
+    estimate: 5500,
+    estimateItems: [{
+      serviceItemId: pricedItem.id,
+      name: pricedItem.name,
+      quantity: 2,
+      unitPrice: pricedItem.unitPrice
+    }],
+    createdAt: Date.now(),
+    dueAt: Date.now() + 86400000
+  };
+  const created = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-priced-estimate-01", type: "job.create", payload: job }]
+  }, ownerToken);
+  assert.deepEqual(created.body.synced, ["event-priced-estimate-01"]);
+
+  const savedJob = (await request("GET", "/api/bootstrap", undefined, ownerToken)).body.jobs
+    .find(item => item.id === job.id);
+  assert.equal(savedJob.estimate, 5500);
+  assert.deepEqual(savedJob.estimateItems, [{
+    jobId: job.id,
+    serviceItemId: pricedItem.id,
+    name: pricedItem.name,
+    quantity: 2,
+    unitPrice: 2750
+  }]);
+
+  const invalidTotal = await request("POST", "/api/sync", {
+    events: [{
+      eventId: "event-priced-estimate-bad",
+      type: "job.create",
+      payload: { ...job, id: "J-priced-estimate-bad", estimate: 5499 }
+    }]
+  }, ownerToken);
+  assert.equal(invalidTotal.body.rejected.length, 1);
+  assert.match(invalidTotal.body.rejected[0].error, /does not match/);
+});
+
+test("vehicle history tracks mileage, claims, consented reminders and job photos", async () => {
+  const job = {
+    id: "J-service-history-01",
+    customer: "History Customer",
+    phone: "0771234567",
+    vehicle: "TVS Apache RTR",
+    registration: "WP ABC 1234",
+    concern: "Periodic service",
+    mechanic: "Mechanic One",
+    estimate: 2400,
+    odometerKm: 12500,
+    createdAt: Date.now(),
+    dueAt: Date.now() + 86400000
+  };
+  const created = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-service-history-01", type: "job.create", payload: job }]
+  }, ownerToken);
+  assert.deepEqual(created.body.synced, ["event-service-history-01"]);
+
+  let history = await request("GET", "/api/service?registration=WP%20ABC%201234", undefined, ownerToken);
+  assert.equal(history.status, 200);
+  assert.equal(history.body.vehicles[0].registration, "WP ABC 1234");
+  assert.equal(history.body.vehicles[0].currentMileage, 12500);
+  assert.equal(history.body.jobs[0].odometerKm, 12500);
+
+  const claim = await request("POST", "/api/service/claims", {
+    jobId: job.id, claimType: "Free service", claimReference: "TVS-FS-001", amount: 2400, notes: "First free service"
+  }, ownerToken);
+  assert.equal(claim.status, 201);
+  const claimStatus = await request("POST", "/api/service/claims/" + claim.body.id + "/status", {
+    status: "Submitted"
+  }, ownerToken);
+  assert.equal(claimStatus.status, 200);
+
+  const reminder = await request("POST", "/api/service/reminders", {
+    registration: job.registration,
+    customer: job.customer,
+    phone: job.phone,
+    dueMileage: 18000,
+    consent: true,
+    notes: "Contact when due"
+  }, ownerToken);
+  assert.equal(reminder.status, 201);
+  const handled = await request("POST", "/api/service/reminders/" + reminder.body.id + "/status", {
+    status: "Completed"
+  }, ownerToken);
+  assert.equal(handled.status, 200);
+
+  const photo = await request("POST", "/api/service/jobs/" + job.id + "/photos", {
+    fileName: "vehicle.jpg",
+    dataUrl: "data:image/jpeg;base64,AQID",
+    caption: "Vehicle at check-in"
+  }, ownerToken);
+  assert.equal(photo.status, 201);
+  const photos = await request("GET", "/api/service/jobs/" + job.id + "/photos", undefined, ownerToken);
+  assert.equal(photos.body.photos.length, 1);
+  assert.equal(photos.body.photos[0].dataUrl, "data:image/jpeg;base64,AQID");
+
+  const completed = await request("POST", "/api/sync", {
+    events: [
+      { eventId: "event-service-progress-01", type: "job.status", payload: { id: job.id, status: "In Progress" } },
+      { eventId: "event-service-complete-01", type: "job.status", payload: { id: job.id, status: "Completed" } }
+    ]
+  }, ownerToken);
+  assert.equal(completed.body.synced.length, 2);
+  history = await request("GET", "/api/service?registration=WP%20ABC%201234", undefined, ownerToken);
+  assert.equal(history.body.claims[0].status, "Submitted");
+  assert.equal(history.body.reminders[0].consent, 1);
+  assert.equal(history.body.reminders[0].status, "Completed");
+  assert.equal(history.body.jobs[0].photoCount, 1);
+  assert.equal(history.body.jobs[0].status, "Completed");
+});
+
+test("service billing issues stock once, invoices final charges and records payments", async () => {
+  const product = {
+    id: "p-service-bill-01", name: "Service bill test filter", sku: "TEST-SERVICE-FILTER",
+    barcode: "", category: "TVS Genuine", rack: "A-10", stock: 5, minStock: 0,
+    cost: 100, price: 100, taxCode: "", taxPercent: 0
+  };
+  const createdProduct = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-service-product-001", type: "product.create", payload: product }]
+  }, ownerToken);
+  assert.deepEqual(createdProduct.body.synced, ["event-service-product-001"]);
+  const settings = await request("POST", "/api/sync", {
+    events: [{
+      eventId: "event-service-product-settings-001",
+      type: "product.price.update",
+      payload: { id: product.id, price: 250, minStock: 2 }
+    }]
+  }, ownerToken);
+  assert.deepEqual(settings.body.synced, ["event-service-product-settings-001"]);
+  const savedProduct = (await request("GET", "/api/bootstrap", undefined, ownerToken)).body.products
+    .find(item => item.id === product.id);
+  assert.equal(savedProduct.price, 250);
+  assert.equal(savedProduct.minStock, 2);
+
+  const supervisorCreated = await request("POST", "/api/users", {
+    username: "service-billing-supervisor",
+    displayName: "Service Billing Supervisor",
+    role: "supervisor",
+    password: "test-service-supervisor-password"
+  }, ownerToken);
+  assert.equal(supervisorCreated.status, 201);
+  const supervisor = await request("POST", "/api/login", {
+    username: "service-billing-supervisor",
+    password: "test-service-supervisor-password"
+  });
+  const supervisorBootstrap = await request("GET", "/api/bootstrap", undefined, supervisor.body.token);
+  const supervisorProduct = supervisorBootstrap.body.products.find(item => item.id === product.id);
+  assert.equal(supervisorProduct.stock, 5);
+  assert.equal(supervisorProduct.price, 250);
+  assert.equal(Object.hasOwn(supervisorProduct, "cost"), false);
+
+  const job = {
+    id: "J-service-invoice-01",
+    customer: "Service Invoice Customer",
+    phone: "0771234567",
+    vehicle: "TVS Apache RTR",
+    registration: "WP INV 1234",
+    concern: "Periodic service",
+    mechanic: "Service Mechanic",
+    status: "Pending",
+    estimate: 800,
+    estimateItems: [],
+    createdAt: Date.now(),
+    dueAt: Date.now() + 86400000
+  };
+  const createdJob = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-service-invoice-job-01", type: "job.create", payload: job }]
+  }, ownerToken);
+  assert.deepEqual(createdJob.body.synced, ["event-service-invoice-job-01"]);
+  const startedJob = await request("POST", "/api/sync", {
+    events: [{
+      eventId: "event-service-invoice-start-01",
+      type: "job.status",
+      payload: { id: job.id, status: "In Progress" }
+    }]
+  }, ownerToken);
+  assert.deepEqual(startedJob.body.synced, ["event-service-invoice-start-01"]);
+
+  const issueBody = {
+    batchId: "service-issue-batch-0001",
+    items: [{ productId: product.id, quantity: 2 }]
+  };
+  const issued = await request("POST", "/api/service/jobs/" + job.id + "/parts", issueBody, supervisor.body.token);
+  assert.equal(issued.status, 201);
+  const duplicateIssue = await request("POST", "/api/service/jobs/" + job.id + "/parts", issueBody, supervisor.body.token);
+  assert.equal(duplicateIssue.status, 200);
+  assert.equal(duplicateIssue.body.duplicate, true);
+  const overIssue = await request("POST", "/api/service/jobs/" + job.id + "/parts", {
+    batchId: "service-issue-batch-0002",
+    items: [{ productId: product.id, quantity: 4 }]
+  }, supervisor.body.token);
+  assert.equal(overIssue.status, 400);
+  let bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(bootstrap.body.products.find(item => item.id === product.id).stock, 3);
+  assert.equal(bootstrap.body.jobs.find(item => item.id === job.id).issuedParts[0].quantity, 2);
+
+  const invoice = await request("POST", "/api/service/jobs/" + job.id + "/invoice", {
+    labourTotal: 800,
+    paymentAmount: 500,
+    method: "Cash",
+    note: "Deposit"
+  }, ownerToken);
+  assert.equal(invoice.status, 201);
+  assert.equal(invoice.body.total, 1300);
+  const duplicateInvoice = await request("POST", "/api/service/jobs/" + job.id + "/invoice", {
+    labourTotal: 800, paymentAmount: 500, method: "Cash"
+  }, ownerToken);
+  assert.equal(duplicateInvoice.status, 409);
+  const issueAfterInvoice = await request("POST", "/api/service/jobs/" + job.id + "/parts", {
+    batchId: "service-issue-batch-0003",
+    items: [{ productId: product.id, quantity: 1 }]
+  }, supervisor.body.token);
+  assert.equal(issueAfterInvoice.status, 409);
+  bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  const savedJob = bootstrap.body.jobs.find(item => item.id === job.id);
+  assert.equal(savedJob.status, "Completed");
+  assert.equal(savedJob.invoice.total, 1300);
+  assert.equal(savedJob.invoice.balanceDue, 800);
+
+  const cashierCreated = await request("POST", "/api/users", {
+    username: "service-billing-cashier",
+    displayName: "Service Billing Cashier",
+    role: "cashier",
+    password: "test-service-cashier-password"
+  }, ownerToken);
+  assert.equal(cashierCreated.status, 201);
+  const cashier = await request("POST", "/api/login", {
+    username: "service-billing-cashier",
+    password: "test-service-cashier-password"
+  });
+  const laterPayment = await request("POST", "/api/service/invoices/" + invoice.body.id + "/payments", {
+    amount: 800, method: "Card", note: "Balance"
+  }, cashier.body.token);
+  assert.equal(laterPayment.status, 201);
+  let billing = await request("GET", "/api/billing", undefined, ownerToken);
+  const savedInvoice = billing.body.serviceInvoices.find(item => item.id === invoice.body.id);
+  assert.equal(savedInvoice.total, 1300);
+  assert.equal(savedInvoice.paidAmount, 1300);
+  assert.equal(savedInvoice.balanceDue, 0);
+  assert.equal(savedInvoice.items.find(item => item.itemType === "part").unitCost, 100);
+  assert.ok(billing.body.cashSummary.sales >= 500);
+
+  const cashierBilling = await request("GET", "/api/billing", undefined, cashier.body.token);
+  const cashierInvoice = cashierBilling.body.serviceInvoices.find(item => item.id === invoice.body.id);
+  assert.equal(Object.hasOwn(cashierInvoice.items[0], "unitCost"), false);
+
+  const businessDate = new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+  const report = await request("GET", "/api/reports?from=" + businessDate + "&to=" + businessDate, undefined, ownerToken);
+  assert.equal(report.body.summary.serviceRevenue, 1300);
+  assert.equal(report.body.summary.servicePartCost, 200);
+  assert.equal(report.body.summary.serviceGrossProfit, 1100);
+  assert.equal(report.body.summary.servicePaymentsCollected, 1300);
+  assert.equal(report.body.technicians.find(item => item.mechanic === "Service Mechanic").invoicedTotal, 1300);
+  assert.ok(report.body.stockMovements.some(item => item.referenceId === issueBody.batchId && item.quantity === -2));
+});
+
+test("billing tracks part payments, refunds, restocking and cash closing", async () => {
+  const event = saleEvent("event-part-payment-0001", "sale-part-payment-0001", "p1", 2, 520);
+  event.payload.date = Date.now();
+  event.payload.paymentAmount = 200;
+  const created = await request("POST", "/api/sync", { events: [event] }, ownerToken);
+  assert.deepEqual(created.body.synced, [event.eventId]);
+
+  let billing = await request("GET", "/api/billing", undefined, ownerToken);
+  let sale = billing.body.sales.find(item => item.id === event.payload.id);
+  assert.equal(sale.netPaid, 200);
+  assert.equal(sale.balanceDue, 840);
+
+  const firstPayment = await request("POST", "/api/sales/" + sale.id + "/payments", {
+    amount: 400, method: "Card", note: "Part payment"
+  }, ownerToken);
+  assert.equal(firstPayment.status, 201);
+  const finalPayment = await request("POST", "/api/sales/" + sale.id + "/payments", {
+    amount: 440, method: "Cash"
+  }, ownerToken);
+  assert.equal(finalPayment.status, 201);
+  const overpayment = await request("POST", "/api/sales/" + sale.id + "/payments", {
+    amount: 1, method: "Cash"
+  }, ownerToken);
+  assert.equal(overpayment.status, 400);
+
+  const returned = await request("POST", "/api/sales/" + sale.id + "/returns", {
+    reason: "Customer returned an unopened unit",
+    method: "Cash",
+    restock: true,
+    items: [{ productId: "p1", quantity: 1 }]
+  }, ownerToken);
+  assert.equal(returned.status, 201);
+  assert.equal(returned.body.refundAmount, 520);
+  const duplicateReturn = await request("POST", "/api/sales/" + sale.id + "/returns", {
+    reason: "Exceeds sold quantity",
+    method: "Cash",
+    restock: true,
+    items: [{ productId: "p1", quantity: 2 }]
+  }, ownerToken);
+  assert.equal(duplicateReturn.status, 400);
+
+  billing = await request("GET", "/api/billing", undefined, ownerToken);
+  sale = billing.body.sales.find(item => item.id === event.payload.id);
+  assert.equal(sale.netPaid, 520);
+  assert.equal(sale.balanceDue, 0);
+  assert.equal(sale.items[0].returnableQuantity, 1);
+
+  const businessDate = new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+  const closed = await request("POST", "/api/cash-closes", {
+    businessDate, openingFloat: 1000, countedCash: 1100, note: "Test close"
+  }, ownerToken);
+  assert.equal(closed.status, 201);
+  assert.equal(closed.body.expectedCash, 1620);
+  assert.equal(closed.body.variance, -520);
+  const repeatedClose = await request("POST", "/api/cash-closes", {
+    businessDate, openingFloat: 1000, countedCash: 1100
+  }, ownerToken);
+  assert.equal(repeatedClose.status, 409);
+});
+
+test("billing search finds bills older than the latest 200", async () => {
+  const db = new DatabaseSync(join(temporaryDirectory, "test.sqlite3"));
+  try {
+    const userId = db.prepare("SELECT id FROM users WHERE username='owner'").get().id;
+    const insertSale = db.prepare("INSERT INTO sales (id,customer,total,method,sold_at,user_id) VALUES (?,?,?,?,?,?)");
+    const insertItem = db.prepare("INSERT INTO sale_items (sale_id,product_id,quantity,unit_price,unit_cost) VALUES (?,?,?,?,?)");
+    for (let index = 0; index < 205; index++) {
+      const id = "archive-sale-" + String(index).padStart(4, "0");
+      insertSale.run(id, "Archive customer", 520, "Cash", index + 1, userId);
+      insertItem.run(id, "p1", 1, 520, 410);
+    }
+  } finally {
+    db.close();
+  }
+
+  const recent = await request("GET", "/api/billing", undefined, ownerToken);
+  assert.equal(recent.body.sales.some(sale => sale.id === "archive-sale-0000"), false);
+  const historical = await request("GET", "/api/billing?search=archive-sale-0000", undefined, ownerToken);
+  assert.equal(historical.status, 200);
+  assert.equal(historical.body.sales.length, 1);
+  assert.equal(historical.body.sales[0].customer, "Archive customer");
+  assert.equal(historical.body.sales[0].items[0].productName, "Engine Oil 10W30");
+});
+
+test("owner tax settings apply to POS returns and service invoices with saved snapshots", async () => {
+  const initialSettings = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  assert.equal(initialSettings.body.taxSettings.mode, "disabled");
+
+  const productTax = await request("POST", "/api/products/p1/tax", {
+    taxCode: "TEST18", taxPercent: 18
+  }, ownerToken);
+  assert.equal(productTax.status, 200);
+
+  const cashierCreated = await request("POST", "/api/users", {
+    username: "tax-test-cashier",
+    displayName: "Tax Test Cashier",
+    role: "cashier",
+    password: "test-tax-cashier-password"
+  }, ownerToken);
+  assert.equal(cashierCreated.status, 201);
+  const cashierLogin = await request("POST", "/api/login", {
+    username: "tax-test-cashier",
+    password: "test-tax-cashier-password"
+  });
+  const forbiddenSettings = await request("POST", "/api/tax-settings", {
+    mode: "inclusive", labourTaxPercent: 10
+  }, cashierLogin.body.token);
+  assert.equal(forbiddenSettings.status, 403);
+
+  const inclusiveSettings = await request("POST", "/api/tax-settings", {
+    mode: "inclusive", labourTaxPercent: 10
+  }, ownerToken);
+  assert.equal(inclusiveSettings.body.mode, "inclusive");
+  const inclusiveSale = saleEvent("event-tax-inclusive-001", "sale-tax-inclusive-001", "p1", 1, 520);
+  inclusiveSale.payload.date = Date.now();
+  inclusiveSale.payload.taxMode = "inclusive";
+  const savedSale = await request("POST", "/api/sync", { events: [inclusiveSale] }, ownerToken);
+  assert.deepEqual(savedSale.body.synced, [inclusiveSale.eventId]);
+  const billing = await request("GET", "/api/billing?search=sale-tax-inclusive-001", undefined, ownerToken);
+  const sale = billing.body.sales[0];
+  assert.equal(sale.total, 520);
+  assert.equal(sale.subtotal, 441);
+  assert.equal(sale.taxTotal, 79);
+  assert.equal(sale.taxMode, "inclusive");
+  assert.equal(sale.items[0].taxAmount, 79);
+  const returned = await request("POST", "/api/sales/" + sale.id + "/returns", {
+    reason: "Tax test return", method: "Cash", restock: true,
+    items: [{ productId: "p1", quantity: 1 }]
+  }, ownerToken);
+  assert.equal(returned.status, 201);
+  assert.equal(returned.body.total, 520);
+  const db = new DatabaseSync(join(temporaryDirectory, "test.sqlite3"));
+  try {
+    assert.equal(db.prepare("SELECT tax_amount AS taxAmount FROM sale_return_items WHERE return_id=?")
+      .get(returned.body.id).taxAmount, 79);
+  } finally {
+    db.close();
+  }
+
+  const exclusiveSettings = await request("POST", "/api/tax-settings", {
+    mode: "exclusive", labourTaxPercent: 10
+  }, ownerToken);
+  assert.equal(exclusiveSettings.body.mode, "exclusive");
+  const exclusiveSale = saleEvent("event-tax-exclusive-001", "sale-tax-exclusive-001", "p1", 1, 520);
+  exclusiveSale.payload.date = Date.now();
+  exclusiveSale.payload.taxMode = "exclusive";
+  exclusiveSale.payload.total = 614;
+  const exclusiveSaved = await request("POST", "/api/sync", { events: [exclusiveSale] }, ownerToken);
+  assert.deepEqual(exclusiveSaved.body.synced, [exclusiveSale.eventId]);
+
+  const serviceProduct = {
+    id: "p-service-tax", name: "Tax Test Filter", sku: "TEST-SERVICE-TAX",
+    barcode: "", category: "TVS Genuine", rack: "A-99", stock: 2, minStock: 0,
+    cost: 50, price: 100, taxCode: "", taxPercent: 10
+  };
+  const createdProduct = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-service-tax-product", type: "product.create", payload: serviceProduct }]
+  }, ownerToken);
+  assert.deepEqual(createdProduct.body.synced, ["event-service-tax-product"]);
+  const job = {
+    id: "J-service-tax-01", customer: "Tax Customer", phone: "0770000000",
+    vehicle: "TVS Test", registration: "WP TAX 001", concern: "Tax calculation test",
+    mechanic: "Tax Mechanic", status: "Pending", estimate: 1000, estimateItems: [],
+    createdAt: Date.now(), dueAt: Date.now() + 86400000
+  };
+  const createdJob = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-service-tax-job", type: "job.create", payload: job }]
+  }, ownerToken);
+  assert.deepEqual(createdJob.body.synced, ["event-service-tax-job"]);
+  const startedJob = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-service-tax-start", type: "job.status", payload: { id: job.id, status: "In Progress" } }]
+  }, ownerToken);
+  assert.deepEqual(startedJob.body.synced, ["event-service-tax-start"]);
+  const issued = await request("POST", "/api/service/jobs/" + job.id + "/parts", {
+    batchId: "service-tax-issue-batch", items: [{ productId: serviceProduct.id, quantity: 1 }]
+  }, ownerToken);
+  assert.equal(issued.status, 201);
+  const invoice = await request("POST", "/api/service/jobs/" + job.id + "/invoice", {
+    labourTotal: 1000, paymentAmount: 0, method: "Cash"
+  }, ownerToken);
+  assert.equal(invoice.status, 201);
+  assert.equal(invoice.body.subtotal, 1100);
+  assert.equal(invoice.body.taxTotal, 110);
+  assert.equal(invoice.body.total, 1210);
+  const savedJob = (await request("GET", "/api/bootstrap", undefined, ownerToken)).body.jobs
+    .find(item => item.id === job.id);
+  assert.equal(savedJob.invoice.taxMode, "exclusive");
+  assert.equal(savedJob.invoice.items.find(item => item.itemType === "part").taxPercent, 10);
+
+  await request("POST", "/api/tax-settings", { mode: "disabled", labourTaxPercent: 0 }, ownerToken);
+  await request("POST", "/api/products/p1/tax", { taxCode: "", taxPercent: 0 }, ownerToken);
+});
+
+test("owner reports compute net POS profit and cashier billing hides costs", async () => {
+  const businessDate = new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+  const invalidDate = await request("GET", "/api/reports?from=2026-02-30&to=2026-03-01", undefined, ownerToken);
+  assert.equal(invalidDate.status, 400);
+  const report = await request("GET", "/api/reports?from=" + businessDate + "&to=" + businessDate, undefined, ownerToken);
+  assert.equal(report.status, 200);
+  assert.equal(report.body.summary.grossSales, 2174);
+  assert.equal(report.body.summary.customerReturns, 1040);
+  assert.equal(report.body.summary.taxCollected, 204);
+  assert.equal(report.body.summary.netRevenue, 1040);
+  assert.equal(report.body.summary.costOfGoodsSold, 820);
+  assert.equal(report.body.summary.grossProfit, 220);
+  assert.equal(report.body.summary.completedServiceJobs, 3);
+  assert.equal(report.body.summary.completedServiceEstimate, 4200);
+  assert.equal(report.body.summary.serviceRevenue, 2400);
+  assert.equal(report.body.summary.servicePartCost, 250);
+  assert.equal(report.body.summary.serviceGrossProfit, 2150);
+  assert.ok(report.body.stockMovements.some(item => item.movementType === "sale return" && item.quantity === 1));
+
+  const cashier = await request("POST", "/api/login", {
+    username: "cashier-view", password: "test-cashier-password-123"
+  });
+  const billing = await request("GET", "/api/billing", undefined, cashier.body.token);
+  assert.equal(billing.status, 200);
+  const sale = billing.body.sales.find(item => item.id === "sale-part-payment-0001");
+  assert.equal(Object.hasOwn(sale.items[0], "unitCost"), false);
+  const forbidden = await request("GET", "/api/reports?from=" + businessDate + "&to=" + businessDate, undefined, cashier.body.token);
+  assert.equal(forbidden.status, 403);
+});
+
+test("purchasing records supplier balances, partial receipts, returns and preserves retail prices", async () => {
+  const before = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  const initialStock = before.body.products.find(item => item.id === "p1").stock;
+  const supplierResult = await request("POST", "/api/suppliers", {
+    name: "Test Parts Supplier",
+    contactName: "Supplier Contact",
+    phone: "0770000000",
+    openingBalance: 1000
+  }, ownerToken);
+  assert.equal(supplierResult.status, 201);
+  const supplierId = supplierResult.body.supplier.id;
+
+  const orderResult = await request("POST", "/api/purchase-orders", {
+    supplierId,
+    notes: "Monthly restock",
+    items: [{ productId: "p1", quantity: 4, unitCost: 525 }]
+  }, ownerToken);
+  assert.equal(orderResult.status, 201);
+  const orderId = orderResult.body.id;
+  let purchasing = await request("GET", "/api/purchasing", undefined, ownerToken);
+  assert.equal(purchasing.status, 200);
+  const purchaseItemId = purchasing.body.orders[0].items[0].id;
+
+  const firstReceipt = await request("POST", "/api/purchase-orders/" + orderId + "/receive", {
+    reference: "INV-001",
+    items: [{ purchaseItemId, quantity: 2 }]
+  }, ownerToken);
+  assert.equal(firstReceipt.status, 201);
+  purchasing = await request("GET", "/api/purchasing", undefined, ownerToken);
+  assert.equal(purchasing.body.orders[0].status, "Partially Received");
+  assert.equal(purchasing.body.suppliers[0].balance, 2050);
+
+  const payment = await request("POST", "/api/supplier-payments", {
+    supplierId, purchaseOrderId: orderId, amount: 500, method: "Bank transfer", reference: "TXN-01"
+  }, ownerToken);
+  assert.equal(payment.status, 201);
+  const lastReceipt = await request("POST", "/api/purchase-orders/" + orderId + "/receive", {
+    items: [{ purchaseItemId, quantity: 2 }]
+  }, ownerToken);
+  assert.equal(lastReceipt.status, 201);
+
+  const returned = await request("POST", "/api/supplier-returns", {
+    purchaseOrderId: orderId, reason: "Damaged packaging",
+    items: [{ purchaseItemId, quantity: 1 }]
+  }, ownerToken);
+  assert.equal(returned.status, 201);
+  const invalidReturn = await request("POST", "/api/supplier-returns", {
+    purchaseOrderId: orderId, reason: "Exceeds received quantity",
+    items: [{ purchaseItemId, quantity: 4 }]
+  }, ownerToken);
+  assert.equal(invalidReturn.status, 400);
+
+  purchasing = await request("GET", "/api/purchasing", undefined, ownerToken);
+  assert.equal(purchasing.body.orders[0].status, "Received");
+  assert.equal(purchasing.body.suppliers[0].balance, 2075);
+  const after = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  const product = after.body.products.find(item => item.id === "p1");
+  assert.equal(product.stock, initialStock + 3);
+  assert.equal(product.cost, 525);
+  assert.equal(product.price, 520);
+
+  const storekeeper = await request("POST", "/api/login", {
+    username: "stockroom-2", password: "test-storekeeper-password-456"
+  });
+  const storekeeperAccess = await request("GET", "/api/purchasing", undefined, storekeeper.body.token);
+  assert.equal(storekeeperAccess.status, 200);
+  const cashier = await request("POST", "/api/login", {
+    username: "cashier-view", password: "test-cashier-password-123"
+  });
+  const denied = await request("GET", "/api/purchasing", undefined, cashier.body.token);
+  assert.equal(denied.status, 403);
+});
+
+test("owner previews and imports customer vehicles without lowering mileage", async () => {
+  const unauthenticated = await request("POST", "/api/vehicles/import/preview", { rows: [] });
+  assert.equal(unauthenticated.status, 401);
+
+  const cashierCreated = await request("POST", "/api/users", {
+    username: "vehicle-import-cashier",
+    displayName: "Vehicle Import Cashier",
+    role: "cashier",
+    password: "test-vehicle-import-cashier"
+  }, ownerToken);
+  assert.equal(cashierCreated.status, 201);
+  const cashierLogin = await request("POST", "/api/login", {
+    username: "vehicle-import-cashier",
+    password: "test-vehicle-import-cashier"
+  });
+  const forbidden = await request("POST", "/api/vehicles/import/preview", {
+    rows: [{ registration: "WP IMP 1001", customer: "Import Customer", phone: "", vehicle: "TVS Test", currentMileage: "1000" }]
+  }, cashierLogin.body.token);
+  assert.equal(forbidden.status, 403);
+
+  const duplicates = await request("POST", "/api/vehicles/import/preview", {
+    rows: [
+      { registration: "wp imp 1001", customer: "Import Customer", phone: "", vehicle: "TVS Test", currentMileage: "1000" },
+      { registration: "WP  IMP 1001", customer: "Duplicate", phone: "", vehicle: "TVS Test", currentMileage: "0" }
+    ]
+  }, ownerToken);
+  assert.equal(duplicates.status, 400);
+  assert.match(duplicates.body.errors.join(" "), /duplicates row/);
+
+  const rows = [
+    { registration: "wp imp 1001", customer: "Import Customer", phone: "0775550001", vehicle: "TVS Apache", currentMileage: "12000" },
+    { registration: "WP IMP 1002", customer: "Second Customer", phone: "", vehicle: "TVS Jupiter", currentMileage: "" }
+  ];
+  const preview = await request("POST", "/api/vehicles/import/preview", { rows }, ownerToken);
+  assert.equal(preview.status, 200);
+  assert.equal(preview.body.rowCount, 2);
+  assert.equal(preview.body.newCount, 2);
+  assert.equal(preview.body.updateCount, 0);
+  const beforeImport = await request("GET", "/api/service?search=WP%20IMP%201001", undefined, ownerToken);
+  assert.equal(beforeImport.body.vehicles.length, 0);
+
+  const imported = await request("POST", "/api/vehicles/import", { rows }, ownerToken);
+  assert.equal(imported.status, 201);
+  assert.equal(imported.body.inserted, 2);
+  assert.equal(imported.body.updated, 0);
+  const byPhone = await request("GET", "/api/service?search=0775550001", undefined, ownerToken);
+  assert.equal(byPhone.body.vehicles[0].registration, "WP IMP 1001");
+  assert.equal(byPhone.body.vehicles[0].currentMileage, 12000);
+
+  const updateRows = [
+    { registration: "WP IMP 1001", customer: "Updated Customer", phone: "0775550002", vehicle: "TVS Apache RTR", currentMileage: "9000" }
+  ];
+  const updatePreview = await request("POST", "/api/vehicles/import/preview", { rows: updateRows }, ownerToken);
+  assert.equal(updatePreview.body.newCount, 0);
+  assert.equal(updatePreview.body.updateCount, 1);
+  assert.equal(updatePreview.body.mileagePreservedCount, 1);
+  const updated = await request("POST", "/api/vehicles/import", { rows: updateRows }, ownerToken);
+  assert.equal(updated.body.inserted, 0);
+  assert.equal(updated.body.updated, 1);
+  assert.equal(updated.body.mileagePreserved, 1);
+  const afterUpdate = await request("GET", "/api/service?search=Updated%20Customer", undefined, ownerToken);
+  assert.equal(afterUpdate.body.vehicles[0].customer, "Updated Customer");
+  assert.equal(afterUpdate.body.vehicles[0].currentMileage, 12000);
+});

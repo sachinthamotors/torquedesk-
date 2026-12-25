@@ -1,0 +1,56 @@
+# TorqueDesk
+
+TorqueDesk is an in-progress dealer operations web app. It has a browser UI, a small authenticated API and a local SQLite database. It requires Node.js 24 or newer because the API currently uses Node's built-in `node:sqlite` module.
+
+## Run locally
+
+In PowerShell, from this folder:
+
+```powershell
+npm install
+$env:TORQUEDESK_ADMIN_PASSWORD = "choose-a-private-password-of-at-least-12-characters"
+node server.mjs
+```
+
+Open `http://127.0.0.1:8000`. If no admin password is configured on the first run, the server generates and prints a one-time owner password. Save it before closing the terminal. The database is created as `torquedesk.sqlite3`; set `TORQUEDESK_DB` to choose another location.
+
+The installable mobile web app is served from the separate `APP` folder at `http://127.0.0.1:8000/APP/`. On Android, open the deployed HTTPS address in Chrome and choose **Install app** or **Add to Home screen**. The PWA uses the same frontend, accounts, database and offline app-shell cache as the web app.
+
+The native Android WebView project is in `APP/android`. It opens the same TorqueDesk app on a dealership HTTPS server, supports camera permission, photo selection and Android system printing, and is not a standalone/offline server. See [APP/android/README.md](APP/android/README.md) for APK build steps. An HTTPS deployment is required for phone access and camera scanning.
+
+Run the API and sync tests with:
+
+```powershell
+npm test
+```
+
+The app shell is cached by a service worker when served from localhost or HTTPS. Sales, part creation, stock adjustments and stock-conflict resolutions are stored on-device until sync succeeds; sync event IDs make retrying safe. When disconnected sales disagree with server stock, the sale is retained and a stock-count conflict is created for reconciliation.
+
+Opening `index.html` directly runs the local demo mode and does not connect to the API.
+
+## Available modules
+
+- Overview, inventory list/search, new parts, stock adjustments and CSV inventory export.
+- Inventory preloaded from `Report-P201.xlsx`: 174 unique parts, 602 units, rack locations, costs and source tax rates. Duplicate part rows are consolidated. Currency is LKR, and each imported part's selling price is initialized to its listed cost with no markup. Existing imported rows with an unset price are updated this way on startup; nonzero prices are left unchanged. Inventory setup lets owners/storekeepers edit selling price and minimum stock and filter parts needing review. Owners can maintain per-part tax codes and rates, but imported rates remain unverified reference values until the dealership confirms them.
+- Counter POS with USB scanner input and browser-camera scanning for common 1D barcode and QR formats using a locally hosted `barcode-detector`/ZXing-WASM decoder. The decoder and WASM file are cached with the app shell for offline use; scan results include the code format and visible detection outline. Camera requests rear-facing 1080p video, makes a best-effort continuous-autofocus request, and provides a Refocus control plus device-supported zoom. Very close focus still depends on the phone's lens; move the camera back and zoom in if needed. Scans match an exact SKU or assigned code; Inventory lets staff scan a barcode while adding a part or assign one to an existing part. Camera access requires permission and HTTPS or localhost.
+- POS payment methods, customer name, optional part payment, checkout and local offline sales queue. Owner-controlled tax setup defaults to disabled; inclusive/exclusive calculation and per-part rates are applied to new sales only after the dealership confirms the rules. Bills store tax snapshots, receipts show tax, returns prorate the saved tax totals, and reports separate tax from net revenue. The Billing view tracks balances and later payments, processes item returns/refunds with optional restocking, and supports one cash closing per Sri Lanka business date. Sales remain in the SQLite database; the view lists the latest 200 bills by default and can search older bills by receipt ID or customer.
+- Customer receipts use an 80mm thermal-paper layout and purchase orders use A4 through separate browser print windows (allow pop-ups). Select the matching 80mm roll in the printer/driver settings if it overrides the page size. Direct cash-drawer kick depends on compatible printer/OS configuration or a separate hardware bridge; it is not sent by the web app.
+- Service job cards, mechanic assignments and status transitions, including sync. Job estimates are built from selectable service concerns with saved LKR prices; owners and supervisors can update common items or add priced custom items before creating a card. Parts can be issued to an active job; stock is deducted transactionally, and the issue price, cost and tax rate are snapshotted. A final service invoice combines issued parts with an editable labour/service charge, can accept a part payment, completes the job, and prints on 80mm thermal paper. Confirmed product and labour tax rules are saved on each invoice. Cashiers can collect later payments from Billing. Vehicle history can be looked up by registration number and includes odometer readings. Owners and supervisors can track warranty/free-service claims, record consent and create date- or mileage-based reminders, and upload, view and download job photos.
+- Owner-only customer/vehicle import accepts CSV files using the downloadable template columns `registration,customer_name,phone,vehicle_make_model,current_mileage` (up to 500 rows and 1 MB per import). The preview checks required fields, duplicate registrations and existing vehicles before applying. Existing registrations update the customer/phone/model; saved mileage is never reduced. Importing does not alter existing jobs, invoices, claims or reminders. Vehicle history search accepts registration, customer name or phone.
+- Owner reports for POS sales, returns, collected payments, POS gross profit, finalized service revenue, service part cost, service margin before mechanic wages, technician performance, stock movement, fast-moving parts and dead stock. Revenue excludes recorded tax and tax collected is reported separately. Completed jobs without a final invoice remain estimates. Profit for older POS sales may be estimated from current product cost if no sale-time cost was captured.
+- Purchasing for owners and storekeepers: supplier records and opening balances, multi-part purchase orders, partial goods receipts, supplier payments and returns. Purchase orders can be printed or saved as PDF using the browser print dialog; they are not automatically sent to suppliers. Received quantities update stock and current purchase cost while preserving the separately configured selling price; supplier balance is opening balance + receipts - payments - returns. Add a new part to Inventory before adding it to a purchase order. These purchasing actions require a live server connection and are recorded in the audit log; they are not yet queued for offline sync.
+- Password-hashed sign-in, expiring bearer sessions, owner-created role accounts, role checks for inventory/POS actions, and audit records for synced changes.
+- SQLite persistence and server bootstrap for inventory, sales and payment/refund ledger, cash closings, service jobs, vehicles, claims, reminders, job photos, suppliers, purchases, supplier payments/returns, sync events and stock conflicts. Additive migrations preserve existing application data.
+- Service-worker app-shell caching for offline access to the web UI.
+
+## Integrations and deployment still required
+
+- Reminder consent and delivery status are recorded, but SMS/WhatsApp messages are not sent. Configure and integrate a messaging provider before enabling delivery.
+- Thermal receipt printing uses the browser print dialog; direct cash-drawer control requires compatible printer configuration or a separately deployed bridge.
+- Receipt pop-up behavior and physical printing still need acceptance testing with the dealership's browser and printer.
+- This repository provides the web application, not an Android APK.
+- Tax functionality supports per-part rates, inclusive/exclusive modes, an optional service labour rate, tax snapshots on new POS/service invoices, prorated return tax, and tax-separated revenue reports. Tax is disabled by default and the workbook's rates are not validated against current legal obligations; the dealership must confirm applicable rates, price treatment, exemptions and invoicing rules with its tax adviser before enabling it. The system is not a tax filing/accounting package. Full accounting and finalized service profit reporting are also outside the current model.
+- Supplier purchasing requires a live connection. Offline billing/sync behavior should be validated for the intended devices and network conditions.
+- Supplier workflows, imported inventory and customer/vehicle data, and printer/scanner hardware still need acceptance testing with the dealership's real operational data and devices.
+
+Node's built-in SQLite module is marked experimental. The local server binds to `127.0.0.1`; do not expose it directly to the internet or use plain HTTP for multi-device access. Production requires a supported database, HTTPS deployment, automatic backups with tested recovery, operational monitoring and end-to-end testing against the dealership's printer, scanners and business rules. Do not import live customer or financial data into this build until the production deployment and backup plan are ready.

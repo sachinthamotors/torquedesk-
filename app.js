@@ -1,0 +1,2928 @@
+(function () {
+  "use strict";
+  const calculateTaxLines = globalThis.TorqueDeskTax.calculateTaxLines;
+
+  const STORAGE_KEY = "torquedesk-mvp-v1";
+  const currency = new Intl.NumberFormat("en-LK", {
+    style: "currency",
+    currency: "LKR",
+    maximumFractionDigits: 0
+  });
+  const day = 86400000;
+  const initialData = {
+    products: Array.isArray(globalThis.TORQUEDESK_IMPORT_PRODUCTS) ? globalThis.TORQUEDESK_IMPORT_PRODUCTS : [
+      { id: "p1", name: "Engine Oil 10W30", sku: "TVS-EO-10W30", barcode: "8901234500012", category: "TVS Genuine", rack: "A-01", stock: 18, minStock: 8, cost: 410, price: 520 },
+      { id: "p2", name: "Oil Filter Assembly", sku: "TVS-OF-2201", barcode: "8901234500029", category: "TVS Genuine", rack: "A-02", stock: 5, minStock: 8, cost: 82, price: 125 },
+      { id: "p3", name: "Brake Shoe Set", sku: "TVS-BS-1110", barcode: "8901234500036", category: "TVS Genuine", rack: "B-04", stock: 12, minStock: 6, cost: 190, price: 280 },
+      { id: "p4", name: "Spark Plug - Standard", sku: "TVS-SP-0042", barcode: "8901234500043", category: "TVS Genuine", rack: "A-05", stock: 3, minStock: 10, cost: 68, price: 110 },
+      { id: "p5", name: "Clutch Cable", sku: "AF-CC-5081", barcode: "8901234500050", category: "Aftermarket", rack: "C-02", stock: 24, minStock: 8, cost: 95, price: 160 },
+      { id: "p6", name: "Air Filter Element", sku: "TVS-AF-3015", barcode: "8901234500067", category: "TVS Genuine", rack: "A-03", stock: 0, minStock: 5, cost: 115, price: 185 },
+      { id: "p7", name: "Front Disc Pad Set", sku: "AF-DP-6402", barcode: "8901234500074", category: "Aftermarket", rack: "B-01", stock: 9, minStock: 5, cost: 240, price: 360 },
+      { id: "p8", name: "Chain Sprocket Kit", sku: "TVS-CS-9008", barcode: "8901234500081", category: "TVS Genuine", rack: "B-06", stock: 7, minStock: 4, cost: 520, price: 740 }
+    ],
+    jobs: [
+      { id: "J-1048", customer: "Arun Prakash", phone: "98765 43210", vehicle: "TVS Apache RTR 160", registration: "TN 09 CK 4821", concern: "Periodic service and brake check", mechanic: "Manoj", status: "In Progress", estimate: 1450, createdAt: Date.now() - day, dueAt: Date.now() + day },
+      { id: "J-1047", customer: "Meena S.", phone: "98400 11223", vehicle: "TVS Jupiter", registration: "TN 10 AX 7914", concern: "Engine noise inspection", mechanic: "Karthik", status: "Pending", estimate: 850, createdAt: Date.now() - day * 2, dueAt: Date.now() },
+      { id: "J-1046", customer: "Vikram Reddy", phone: "90031 88442", vehicle: "Honda Activa 6G", registration: "TN 07 BR 2308", concern: "Oil change and general check", mechanic: "Suresh", status: "Completed", estimate: 720, createdAt: Date.now() - day * 2, dueAt: Date.now() - day },
+      { id: "J-1045", customer: "Sanjay Kumar", phone: "97910 67431", vehicle: "TVS Ntorq 125", registration: "TN 11 BM 1490", concern: "Electrical issue - self start", mechanic: "Manoj", status: "In Progress", estimate: 1100, createdAt: Date.now() - day * 3, dueAt: Date.now() + day }
+    ],
+    serviceItems: [],
+    sales: [
+      { id: "S-2291", customer: "Walk-in customer", total: 1450, method: "UPI", date: Date.now() - 1700000, items: 2 },
+      { id: "S-2290", customer: "Praveen Kumar", total: 680, method: "Cash", date: Date.now() - 3800000, items: 3 },
+      { id: "S-2289", customer: "Walk-in customer", total: 2180, method: "Card", date: Date.now() - 5900000, items: 2 },
+      { id: "S-2288", customer: "Lakshmi N.", total: 920, method: "UPI", date: Date.now() - 8000000, items: 1 },
+      { id: "S-2287", customer: "Walk-in customer", total: 360, method: "Cash", date: Date.now() - 10000000, items: 1 }
+    ],
+    outbox: [],
+    conflicts: []
+  };
+  const state = {
+    data: loadData(),
+    view: "dashboard",
+    currentUser: null,
+    taxSettings: { mode: "disabled", labourTaxPercent: 0 },
+    users: [],
+    purchasing: null,
+    purchasingLoading: false,
+    billing: null,
+    billingLoading: false,
+    billingSearch: "",
+    service: null,
+    serviceLoading: false,
+    serviceSearch: "",
+    reports: null,
+    reportsLoading: false,
+    reportTo: new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10),
+    reportFrom: new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 7) + "-01",
+    cart: [],
+    inventorySearch: "",
+    inventoryCategory: "All categories",
+    inventoryNeedsSetupOnly: false,
+    jobFilter: "All",
+    posSearch: "",
+    barcodeScanStop: null,
+    barcodeScannerReady: null,
+    toastTimer: null
+  };
+
+  function loadData() {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (!saved) return structuredCloneSafe(initialData);
+      const parsed = JSON.parse(saved);
+      if (!parsed || !Array.isArray(parsed.products) || !Array.isArray(parsed.jobs) || !Array.isArray(parsed.sales)) {
+        throw new Error("Saved data has an invalid shape.");
+      }
+      if (!Array.isArray(parsed.outbox)) parsed.outbox = [];
+      if (!Array.isArray(parsed.conflicts)) parsed.conflicts = [];
+      if (!Array.isArray(parsed.serviceItems)) parsed.serviceItems = [];
+      const importedProducts = new Map(initialData.products.map(function (product) { return [product.id, product]; }));
+      parsed.products.forEach(function (product) {
+        const imported = importedProducts.get(product.id);
+        if (imported && product.price === 0 && product.cost > 0) product.price = product.cost;
+      });
+      return parsed;
+    } catch (error) {
+      console.error("Could not load saved TorqueDesk data.", error);
+      return structuredCloneSafe(initialData);
+    }
+  }
+
+  function resolveStockConflictModal(conflict) {
+    const product = state.data.products.find(function (item) { return item.id === conflict.productId; });
+    if (!product) {
+      showToast("The conflicted part is not available in this device’s inventory.");
+      return;
+    }
+    openModal("Reconcile offline sale", product.name + " · enter the physical count after checking the shelf.", [
+      field("physicalCount", "Physical quantity on hand", { type: "number", min: 0, value: product.stock })
+    ].join(""), "Save count", function (form) {
+      const count = Number(form.get("physicalCount"));
+      if (!Number.isSafeInteger(count) || count < 0) {
+        showToast("Enter a non-negative whole-number stock count.");
+        return false;
+      }
+      product.stock = count;
+      state.data.conflicts = state.data.conflicts.filter(function (item) { return Number(item.id) !== Number(conflict.id); });
+      state.data.outbox.push(createSyncEvent("stock.conflict.resolve", {
+        conflictId: Number(conflict.id),
+        physicalCount: count
+      }));
+      saveData();
+      render();
+      showToast("Physical count saved for reconciliation.");
+      syncOutbox();
+    });
+  }
+
+  function structuredCloneSafe(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function saveData() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.data));
+      updateSyncStatus();
+      return true;
+    } catch (error) {
+      console.error("Could not save TorqueDesk data.", error);
+      showToast("Changes could not be saved in this browser.");
+      return false;
+    }
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (char) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char];
+    });
+  }
+
+  function money(amount) {
+    return currency.format(Number(amount) || 0);
+  }
+
+  function todayStart() {
+    const date = new Date();
+    date.setHours(0, 0, 0, 0);
+    return date.getTime();
+  }
+
+  function dateLabel(timestamp) {
+    return new Date(timestamp).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+  }
+
+  function removeDemoRecords() {
+    const sampleSales = new Set(initialData.sales.map(function (sale) { return sale.id; }));
+    const sampleJobs = new Set(initialData.jobs.map(function (job) { return job.id; }));
+    state.data.sales = state.data.sales.filter(function (sale) { return !sampleSales.has(sale.id); });
+    state.data.jobs = state.data.jobs.filter(function (job) { return !sampleJobs.has(job.id); });
+  }
+
+  function mergeServerSnapshot(snapshot) {
+    removeDemoRecords();
+    const role = state.currentUser ? state.currentUser.role : "";
+    if (snapshot.taxSettings) state.taxSettings = snapshot.taxSettings;
+    if (Array.isArray(snapshot.serviceItems)) state.data.serviceItems = snapshot.serviceItems;
+    if (["owner", "cashier", "storekeeper"].includes(role)) {
+      const serverProducts = new Map(snapshot.products.map(function (product) { return [product.id, product]; }));
+      const pendingProductIds = new Set(state.data.outbox.filter(function (event) {
+        return event.type === "product.create";
+      }).map(function (event) { return event.payload.id; }));
+      state.data.products = state.data.products.filter(function (product) {
+        return serverProducts.has(product.id) || pendingProductIds.has(product.id);
+      });
+      state.data.products.forEach(function (product) {
+        const serverProduct = serverProducts.get(product.id);
+        if (serverProduct) {
+          Object.assign(product, serverProduct);
+          serverProducts.delete(product.id);
+        }
+      });
+      state.data.products = state.data.products.concat(Array.from(serverProducts.values()));
+      if (role === "cashier") {
+        state.data.products.forEach(function (product) {
+          delete product.cost;
+          delete product.minStock;
+          delete product.rack;
+        });
+      }
+    } else if (role === "supervisor") {
+      state.data.products = (snapshot.products || []).map(function (product) {
+        return {
+          id: product.id, name: product.name, sku: product.sku,
+          stock: product.stock, price: product.price
+        };
+      });
+    } else {
+      state.data.products = [];
+    }
+    if (["owner", "cashier"].includes(role)) {
+      const pendingSaleIds = new Set(state.data.outbox.filter(function (event) { return event.type === "sale"; }).map(function (event) { return event.payload.id; }));
+      const localPendingSales = state.data.sales.filter(function (sale) { return pendingSaleIds.has(sale.id); });
+      const remoteSales = snapshot.sales || [];
+      const remoteSaleIds = new Set(remoteSales.map(function (sale) { return sale.id; }));
+      state.data.sales = remoteSales.concat(localPendingSales.filter(function (sale) { return !remoteSaleIds.has(sale.id); }));
+    } else {
+      state.data.sales = [];
+    }
+    const pendingJobEvents = state.data.outbox.filter(function (event) {
+      return event.type === "job.create" || event.type === "job.status";
+    });
+    if (["owner", "supervisor", "mechanic"].includes(role)) {
+      const pendingJobIds = new Set(pendingJobEvents.filter(function (event) { return event.type === "job.create"; })
+        .map(function (event) { return event.payload.id; }));
+      const localPendingJobs = state.data.jobs.filter(function (job) { return pendingJobIds.has(job.id); });
+      state.data.jobs = (snapshot.jobs || []).concat(localPendingJobs.filter(function (job) {
+        return !(snapshot.jobs || []).some(function (remoteJob) { return remoteJob.id === job.id; });
+      }));
+      pendingJobEvents.filter(function (event) { return event.type === "job.status"; }).forEach(function (event) {
+        const job = state.data.jobs.find(function (item) { return item.id === event.payload.id; });
+        if (job) job.status = event.payload.status;
+      });
+    } else {
+      state.data.jobs = [];
+    }
+    state.data.conflicts = ["owner", "storekeeper"].includes(role) ? snapshot.conflicts || [] : [];
+    state.data.outbox.filter(function (event) { return event.type === "product.price.update"; }).forEach(function (event) {
+      const product = state.data.products.find(function (item) { return item.id === event.payload.id; });
+      if (product) {
+        product.price = event.payload.price;
+        if (Number.isSafeInteger(event.payload.minStock)) product.minStock = event.payload.minStock;
+      }
+    });
+    state.data.outbox.filter(function (event) { return event.type === "product.barcode.update"; }).forEach(function (event) {
+      const product = state.data.products.find(function (item) { return item.id === event.payload.id; });
+      if (product) product.barcode = event.payload.barcode;
+    });
+  }
+
+  function createSyncEvent(type, payload) {
+    return {
+      eventId: typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2),
+      type: type,
+      payload: payload
+    };
+  }
+
+  function timeLabel(timestamp) {
+    return new Date(timestamp).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+  }
+
+  function getStockStatus(product) {
+    if (product.stock <= 0) return { text: "Out of stock", className: "badge-out" };
+    if (product.minStock <= 0) return { text: "Set minimum", className: "badge-low" };
+    if (product.stock <= product.minStock) return { text: "Low stock", className: "badge-low" };
+    return { text: "In stock", className: "badge-ok" };
+  }
+
+  function getJobBadge(status) {
+    if (status === "Completed") return "badge-complete";
+    if (status === "In Progress") return "badge-progress";
+    return "badge-pending";
+  }
+
+  function getInitials(name) {
+    return String(name).split(/\s+/).slice(0, 2).map(function (part) { return part.charAt(0); }).join("").toUpperCase();
+  }
+
+  function pageHeading(eyebrow, title, description, buttonText, buttonAction, icon) {
+    return '<div class="page-heading"><div><div class="eyebrow">' + eyebrow + '</div><h1>' + title + '</h1><p>' + description + '</p></div>' +
+      (buttonText ? '<button class="button button-primary" data-action="' + buttonAction + '"><span>' + (icon || "+") + '</span><span class="button-label">' + buttonText + '</span></button>' : "") + '</div>';
+  }
+
+  function dashboardView() {
+    const todaySales = state.data.sales.filter(function (sale) { return sale.date >= todayStart(); });
+    const revenue = todaySales.reduce(function (sum, sale) { return sum + sale.total; }, 0);
+    const inProgress = state.data.jobs.filter(function (job) { return job.status === "In Progress"; }).length;
+    const alerts = state.data.products.filter(function (product) { return product.stock <= product.minStock; });
+    const configuredMinimums = state.data.products.filter(function (product) { return product.minStock > 0; }).length;
+    const recent = state.data.sales.slice().sort(function (a, b) { return b.date - a.date; }).slice(0, 4);
+    const hour = new Date().getHours();
+    const greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+    return pageHeading(new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" }).toUpperCase(), greeting + ", Ravi", "Here’s what’s happening at your dealership today.", "New sale", "open-pos", "＋") +
+      '<section class="stats-grid">' +
+      statCard("Today’s sales", money(revenue), "↗", "blue", '<span class="positive">' + todaySales.length + ' transactions</span> recorded today') +
+      statCard("Active service jobs", String(inProgress), "⚙", "green", state.data.jobs.filter(function (job) { return job.status === "Pending"; }).length + " waiting for service") +
+      statCard("Inventory items", String(state.data.products.length), "▦", "gold", state.data.products.reduce(function (sum, product) { return sum + product.stock; }, 0) + " total units in stock") +
+      statCard("Stock alerts", String(alerts.length), "!", "", alerts.length ? "Items at or below minimum stock" : configuredMinimums === state.data.products.length ? "All parts are above minimum" : "Minimum levels missing for " + (state.data.products.length - configuredMinimums) + " parts") +
+      '</section>' +
+      '<div class="dashboard-grid"><section class="panel"><div class="panel-heading"><div><h2>Counter sales</h2><p>Sales revenue over the last 7 days</p></div><div class="chart-legend"><span><i class="legend-dot"></i>Sales</span></div></div>' + renderChart() + '</section>' +
+      '<section class="panel"><div class="panel-heading"><div><h2>Stock alerts</h2><p>Parts to reorder soon</p></div><button class="text-link" data-view="inventory">View inventory</button></div><div class="alert-list">' + (alerts.length ? alerts.slice(0, 4).map(function (product) {
+        return '<div class="alert-row"><span class="alert-symbol">!</span><div class="alert-copy"><strong>' + escapeHtml(product.name) + '</strong><small>' + escapeHtml(product.sku) + ' · Rack ' + escapeHtml(product.rack) + '</small></div><span class="alert-stock">' + product.stock + ' left</span></div>';
+      }).join("") : '<div class="empty-state">' + (configuredMinimums === state.data.products.length ? "No stock alerts. You’re all set." : "Set minimum stock levels to enable alerts for every part.") + '</div>') +
+      state.data.conflicts.map(function (conflict) {
+        const product = state.data.products.find(function (item) { return item.id === conflict.productId; });
+        const canResolve = !state.currentUser || ["owner", "storekeeper"].includes(state.currentUser.role);
+        return '<div class="alert-row"><span class="alert-symbol">↻</span><div class="alert-copy"><strong>' + escapeHtml(product ? product.name : conflict.product || "Part") + ' · count needed</strong><small>Offline sale: ' + conflict.requested + ' sold; server had ' + conflict.available + '</small></div>' + (canResolve ? '<button class="text-link" data-action="resolve-stock-conflict" data-id="' + escapeHtml(conflict.id) + '">Resolve</button>' : '<span class="alert-stock">Needs count</span>') + '</div>';
+      }).join("") + '</div></section></div>' +
+      '<section class="panel activity-panel"><div class="panel-heading"><div><h2>Recent sales</h2><p>Latest counter transactions</p></div><button class="text-link" data-view="pos">Open point of sale</button></div><div class="activity-list">' + (recent.length ? recent.map(function (sale) {
+        return '<div class="activity-row"><span class="activity-mark">▤</span><div class="activity-body"><strong>' + escapeHtml(sale.customer) + '</strong><small>' + escapeHtml(sale.id) + ' · ' + sale.items + (sale.items === 1 ? " item" : " items") + ' · ' + timeLabel(sale.date) + '</small></div><span class="activity-amount">' + money(sale.total) + '</span></div>';
+      }).join("") : '<div class="empty-state">Sales will appear here after checkout.</div>') + '</div></section>';
+  }
+
+  function statCard(label, value, icon, tone, foot) {
+    return '<article class="stat-card"><div class="stat-top"><span>' + label + '</span><span class="stat-icon ' + tone + '">' + icon + '</span></div><div class="stat-value">' + value + '</div><div class="stat-foot">' + foot + '</div></article>';
+  }
+
+  function renderChart() {
+    const start = todayStart();
+    const totals = Array.from({ length: 7 }, function (_, index) {
+      const date = start - (6 - index) * day;
+      return state.data.sales.filter(function (sale) {
+        return sale.date >= date && sale.date < date + day;
+      }).reduce(function (sum, sale) { return sum + sale.total; }, 0);
+    });
+    const maxTotal = Math.max.apply(null, totals);
+    const scale = Math.max(1000, Math.ceil(maxTotal / 4 / 1000) * 1000);
+    const points = totals.map(function (total, index) {
+      return (index * 100 / 6) + "," + (95 - total / (scale * 4) * 85);
+    }).join(" ");
+    const ticks = Array.from({ length: 5 }, function (_, index) {
+      return '<span>' + (index === 4 ? "LKR 0" : "LKR " + ((scale * (4 - index)) / 1000) + "k") + '</span>';
+    }).join("");
+    const labels = Array.from({ length: 7 }, function (_, index) { return dateLabel(start - (6 - index) * day); });
+    return '<div class="chart-wrap"><div class="chart-labels-y">' + ticks + '</div><div class="chart-grid"></div><svg class="chart-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Counter sales revenue over the last seven days"><defs><linearGradient id="salesFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#ee5b36" stop-opacity=".16"/><stop offset="1" stop-color="#ee5b36" stop-opacity="0"/></linearGradient></defs><polygon points="0,100 ' + points + ' 100,100" fill="url(#salesFill)"/><polyline points="' + points + '" fill="none" stroke="#ee5b36" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/></svg><div class="chart-labels-x">' + labels.map(function (label) { return "<span>" + label + "</span>"; }).join("") + '</div></div>';
+  }
+
+  function inventoryView() {
+    const categories = ["All categories"].concat(Array.from(new Set(state.data.products.map(function (product) { return product.category; }))));
+    const setupCount = state.data.products.filter(function (product) {
+      return product.minStock <= 0 || product.price <= product.cost;
+    }).length;
+    const filtered = state.data.products.filter(function (product) {
+      const search = state.inventorySearch.toLowerCase();
+      const matchesSearch = !search || [product.name, product.sku, product.barcode, product.rack].some(function (value) { return String(value).toLowerCase().includes(search); });
+      const needsSetup = product.minStock <= 0 || product.price <= product.cost;
+      return matchesSearch && (state.inventoryCategory === "All categories" || product.category === state.inventoryCategory) &&
+        (!state.inventoryNeedsSetupOnly || needsSetup);
+    });
+    const taxSettingsAction = state.currentUser && state.currentUser.role === "owner"
+      ? '<button class="button button-secondary" data-action="tax-settings">Tax setup · ' + escapeHtml(state.taxSettings.mode) + '</button>'
+      : "";
+    return pageHeading("PARTS & STOCK", "Inventory", state.data.products.length + " parts across your racks and bins. Tax is off until the owner confirms the dealership's tax rules.", "Add part", "add-product", "＋") +
+      '<div class="table-panel"><div class="table-tools"><label class="search-field"><span>⌕</span><input id="inventory-search" type="search" placeholder="Search parts, SKU, barcode..." value="' + escapeHtml(state.inventorySearch) + '"></label><select class="tool-select" id="inventory-category">' + categories.map(function (category) { return '<option' + (category === state.inventoryCategory ? " selected" : "") + '>' + escapeHtml(category) + '</option>'; }).join("") + '</select><button class="button button-secondary" data-action="toggle-inventory-setup">' + (state.inventoryNeedsSetupOnly ? "Show all parts" : "Needs setup · " + setupCount) + '</button>' + taxSettingsAction + '<button class="button button-secondary" data-action="export-inventory">↓ <span class="button-label">Export</span></button></div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Part</th><th>Category</th><th>Rack / bin</th><th>In stock</th><th>Unit price</th><th>Tax %</th><th>Status</th><th></th></tr></thead><tbody>' +
+      (filtered.length ? filtered.map(function (product) {
+        const status = getStockStatus(product);
+        const priceLabel = Number(product.price) > 0
+          ? money(product.price) + (product.price <= product.cost ? '<small class="purchase-subline">Review margin · cost ' + money(product.cost) + '</small>' : "")
+          : "Not set";
+        const taxPercent = Number(product.taxPercent) || 0;
+        return '<tr><td><div class="part-cell"><span class="part-icon">▦</span><div><strong>' + escapeHtml(product.name) + '</strong><small>' + escapeHtml(product.sku) + ' · ' + escapeHtml(product.barcode) + '</small></div></div></td><td><span class="category-chip">' + escapeHtml(product.category) + '</span></td><td>' + escapeHtml(product.rack) + '</td><td><strong>' + product.stock + '</strong> <span style="color:#a0a4ad">/ min ' + product.minStock + '</span></td><td>' + priceLabel + '</td><td>' + taxPercent + '%' + (state.taxSettings.mode === "disabled" && taxPercent > 0 ? '<small class="purchase-subline">not applied</small>' : "") + '</td><td><span class="badge ' + status.className + '">' + status.text + '</span></td><td><button class="row-action" data-action="edit-price" data-id="' + escapeHtml(product.id) + '" aria-label="Set selling price and minimum stock for ' + escapeHtml(product.name) + '" title="Set selling price and minimum stock">Setup</button>' + (state.currentUser && state.currentUser.role === "owner" ? '<button class="row-action" data-action="edit-product-tax" data-id="' + escapeHtml(product.id) + '" aria-label="Set tax rate for ' + escapeHtml(product.name) + '" title="Set tax rate">Tax</button>' : "") + '<button class="row-action" data-action="edit-barcode" data-id="' + escapeHtml(product.id) + '" aria-label="Set barcode for ' + escapeHtml(product.name) + '" title="Set barcode or QR value">Code</button><button class="row-action" data-action="adjust-stock" data-id="' + escapeHtml(product.id) + '" aria-label="Adjust stock for ' + escapeHtml(product.name) + '" title="Adjust stock">＋</button></td></tr>';
+      }).join("") : '<tr><td colspan="8"><div class="empty-state">No parts found. Try a different search or category.</div></td></tr>') +
+      '</tbody></table></div><div class="table-tools"><span style="color:#999da6;font-size:10px">Showing ' + filtered.length + ' of ' + state.data.products.length + ' parts. Setup filter includes missing minimum stock or a selling price at/below cost.</span></div></div>';
+  }
+
+  function posView() {
+    const products = state.data.products.filter(function (product) {
+      const search = state.posSearch.toLowerCase();
+      return !search || [product.name, product.sku, product.barcode].some(function (value) { return String(value).toLowerCase().includes(search); });
+    });
+    const taxSummary = cartTaxTotals();
+    const taxMode = state.taxSettings.mode;
+    return pageHeading("COUNTER SALES", "Point of sale", "Scan a part or choose it below to add it to the bill.", "", "", "") +
+      '<div class="pos-layout"><section class="pos-panel"><div class="pos-controls"><label class="scan-wrap"><span>⌕</span><input id="pos-search" type="search" placeholder="Scan barcode or search part..." value="' + escapeHtml(state.posSearch) + '"></label><button class="button button-secondary camera-scan-button" data-action="camera-scan" type="button">Camera scan</button></div><div class="product-grid">' +
+      (products.length ? products.map(function (product) {
+        const priceSet = Number(product.price) > 0;
+        return '<button class="product-tile" data-action="add-to-cart" data-id="' + escapeHtml(product.id) + '"' + (product.stock < 1 || !priceSet ? " disabled" : "") + '><span class="tile-icon">▦</span><span class="tile-stock">' + product.stock + ' in stock</span><strong>' + escapeHtml(product.name) + '</strong><small>' + escapeHtml(product.sku) + '</small><span class="tile-price">' + (priceSet ? money(product.price) : "Price not set") + '</span></button>';
+      }).join("") : '<div class="empty-state">No parts match your search.</div>') + '</div></section>' +
+      '<aside class="pos-panel cart-panel"><div class="cart-title"><h2>Current bill</h2><span class="cart-count">' + cartQuantity() + ' items</span></div><div class="cart-items">' +
+      (state.cart.length ? state.cart.map(function (line) {
+        const index = state.cart.indexOf(line);
+        return '<div class="cart-line"><div><div class="cart-line-name">' + escapeHtml(line.name) + '</div><div class="cart-line-sub">' + money(line.price) + ' each' +
+          (taxMode === "inclusive" ? " · tax included" : taxMode === "exclusive" ? " · tax added at checkout" : "") +
+          '</div><div class="qty-control"><button data-action="cart-qty" data-id="' + escapeHtml(line.id) + '" data-change="-1" aria-label="Decrease quantity">−</button><span>' + line.quantity + '</span><button data-action="cart-qty" data-id="' + escapeHtml(line.id) + '" data-change="1" aria-label="Increase quantity">+</button></div></div><div class="cart-line-total">' + money(taxSummary.items[index].total) + '</div></div>';
+      }).join("") : '<div class="cart-empty">Your bill is empty.<br>Choose a part to get started.</div>') +
+      '</div><div class="cart-totals"><div class="total-row"><span>Subtotal before tax</span><span>' + money(taxSummary.subtotal) + '</span></div><div class="total-row"><span>Tax' +
+      (taxMode === "inclusive" ? " · included" : taxMode === "exclusive" ? " · added" : "") +
+      '</span><span>' + money(taxSummary.taxTotal) + '</span></div><div class="total-row grand"><span>Total due</span><span>' + money(taxSummary.total) + '</span></div></div><div class="cart-payment"><select id="payment-method" aria-label="Payment method"><option>Cash</option><option>UPI</option><option>Card</option></select><button class="button button-secondary" data-action="customer-name">Add customer</button></div><label class="payment-amount-field">Paid now (LKR)<input id="payment-amount" type="number" min="0" max="' + taxSummary.total + '" step="1" value="' + taxSummary.total + '" aria-label="Amount paid now"></label><button class="button button-primary cart-checkout" data-action="checkout"' + (state.cart.length ? "" : " disabled") + '>Complete sale · ' + money(taxSummary.total) + '</button></aside></div>';
+  }
+
+  function jobsView() {
+    const columns = ["Pending", "In Progress", "Completed"];
+    let jobs = state.data.jobs.slice().sort(function (a, b) { return b.createdAt - a.createdAt; });
+    if (state.currentUser && state.currentUser.role === "mechanic") {
+      jobs = jobs.filter(function (job) { return job.mechanic.toLowerCase() === state.currentUser.displayName.toLowerCase(); });
+    }
+    if (state.jobFilter !== "All") jobs = jobs.filter(function (job) { return job.status === state.jobFilter; });
+    const canManageServiceItems = state.currentUser && ["owner", "supervisor"].includes(state.currentUser.role);
+    return pageHeading("WORKSHOP", "Service jobs", "Manage check-ins, estimates and work in progress.", "New job card", "add-job", "＋") +
+      '<div class="table-tools job-tools"><select class="tool-select" id="job-filter"><option' + (state.jobFilter === "All" ? " selected" : "") + ' value="All">All service jobs</option>' + columns.map(function (column) { return '<option' + (state.jobFilter === column ? " selected" : "") + '>' + column + '</option>'; }).join("") + '</select><span style="color:#999da6;font-size:10px">' + jobs.length + ' job cards</span>' +
+      (canManageServiceItems ? '<button class="button button-secondary" data-action="manage-service-items">Service concerns &amp; prices</button>' : "") + '</div><div class="job-board">' +
+      columns.map(function (column) {
+        const columnJobs = jobs.filter(function (job) { return job.status === column; });
+        return '<section class="job-column"><div class="column-heading"><span>' + column + '</span><span>' + columnJobs.length + '</span></div><div class="job-stack">' +
+          (columnJobs.length ? columnJobs.map(function (job) {
+            const nextStatus = job.status === "Pending" ? "In Progress" : job.status === "In Progress" ? "Completed" : "";
+            return '<article class="job-card"><div class="job-card-top"><span class="job-number">' + escapeHtml(job.id) + '</span><span class="badge ' + getJobBadge(job.status) + '">' + escapeHtml(job.status) + '</span></div><h3>' + escapeHtml(job.customer) + '</h3><div class="job-vehicle">' + escapeHtml(job.vehicle) + '</div><span class="job-reg">' + escapeHtml(job.registration) + '</span><div class="job-meta"><span>Concern</span><strong>' + escapeHtml(job.concern) + '</strong></div><div class="job-meta"><span>Odometer</span><strong>' + Number(job.odometerKm || 0).toLocaleString("en-LK") + ' km</strong></div><div class="job-meta"><span>' + (job.invoice ? "Final bill" : "Est. amount") + '</span><strong>' + money(job.invoice ? job.invoice.total : job.estimate) + '</strong></div><div class="job-meta"><span>Due ' + dateLabel(job.dueAt) + '</span><strong>' + escapeHtml(job.phone) + '</strong></div><div class="job-card-footer"><span class="job-mechanic"><i class="mini-avatar">' + getInitials(job.mechanic) + '</i>' + escapeHtml(job.mechanic) + '</span>' + (nextStatus ? '<button class="job-next" data-action="advance-job" data-id="' + escapeHtml(job.id) + '">Mark ' + nextStatus.toLowerCase() + ' →</button>' : '<span class="badge badge-complete">Ready</span>') + '</div><button class="job-photo-button" data-action="view-job-estimate" data-id="' + escapeHtml(job.id) + '">View estimated bill</button>' + (canManageServiceItems ? (job.invoice ? '<button class="job-photo-button" data-action="view-service-invoice" data-id="' + escapeHtml(job.id) + '">View final bill</button>' : '<button class="job-photo-button" data-action="service-job-billing" data-id="' + escapeHtml(job.id) + '">Parts &amp; final bill</button>') : "") + '<button class="job-photo-button" data-action="job-photos" data-id="' + escapeHtml(job.id) + '">Add / view vehicle photos</button></article>';
+          }).join("") : '<div class="empty-state">No ' + column.toLowerCase() + ' jobs.</div>') + '</div></section>';
+      }).join("") + '</div>';
+  }
+
+  function usersView() {
+    return pageHeading("TEAM & PERMISSIONS", "Staff & access", "Create individual accounts with role-based access.", "Add staff member", "add-user", "＋") +
+      '<div class="table-panel"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th></tr></thead><tbody>' +
+      (state.users.length ? state.users.map(function (user) {
+        return '<tr><td><strong>' + escapeHtml(user.displayName) + '</strong></td><td>' + escapeHtml(user.username) + '</td><td><span class="category-chip">' + escapeHtml(user.role) + '</span></td><td><span class="badge ' + (user.active ? "badge-ok" : "badge-out") + '">' + (user.active ? "Active" : "Disabled") + '</span></td></tr>';
+      }).join("") : '<tr><td colspan="4"><div class="empty-state">No staff accounts loaded yet.</div></td></tr>') +
+      '</tbody></table></div></div>';
+  }
+
+  function purchasingView() {
+    const data = state.purchasing;
+    if (!data) {
+      return pageHeading("STOCK & SUPPLIERS", "Purchasing", "Track suppliers, purchase orders, received stock and balances.", "Add supplier", "add-supplier", "＋") +
+        '<div class="table-panel"><div class="empty-state">' + (state.purchasingLoading ? "Loading purchasing records…" : "Purchasing records have not loaded yet.") + '</div></div>';
+    }
+    const openOrders = data.orders.filter(function (order) { return order.status === "Ordered" || order.status === "Partially Received"; }).length;
+    const payable = data.suppliers.reduce(function (sum, supplier) { return sum + Math.max(0, supplier.balance); }, 0);
+    const received = data.receipts.reduce(function (sum, receipt) { return sum + receipt.total; }, 0);
+    return pageHeading("STOCK & SUPPLIERS", "Purchasing", "Receive goods into inventory, manage returns and track supplier balances.", "Add supplier", "add-supplier", "＋") +
+      '<section class="stats-grid">' +
+      statCard("Suppliers", String(data.suppliers.length), "♙", "blue", "Saved supplier accounts") +
+      statCard("Open purchase orders", String(openOrders), "▤", "gold", "Ordered or partly received") +
+      statCard("Supplier balances", money(payable), "LKR", "green", "Payable balance; supplier credits excluded") +
+      statCard("Received purchases", money(received), "↓", "", "Latest 100 goods receipts") +
+      '</section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Purchase orders</strong><button class="button button-primary" data-action="create-purchase-order">＋ New purchase order</button></div><div class="table-wrap"><table><thead><tr><th>Order</th><th>Supplier</th><th>Ordered</th><th>Items</th><th>Value</th><th>Status</th><th>Actions</th></tr></thead><tbody>' +
+      (data.orders.length ? data.orders.map(function (order) {
+        const canReceive = order.status === "Ordered" || order.status === "Partially Received";
+        const canReturn = order.items.some(function (item) { return item.returnableQuantity > 0; });
+        const summary = order.items.map(function (item) { return escapeHtml(item.productName) + " × " + item.quantity; }).join(", ");
+        return '<tr><td><strong>' + escapeHtml(order.id.slice(0, 8).toUpperCase()) + '</strong><small class="purchase-subline">' + escapeHtml(order.notes || "No notes") + '</small></td><td>' + escapeHtml(order.supplierName) + '</td><td>' + dateLabel(order.orderedAt) + '</td><td><span title="' + summary + '">' + order.items.length + ' part' + (order.items.length === 1 ? "" : "s") + '</span></td><td>' + money(order.orderedTotal) + '<small class="purchase-subline">Received ' + money(order.receivedTotal) + '</small></td><td><span class="badge ' + (order.status === "Received" ? "badge-ok" : order.status === "Partially Received" ? "badge-progress" : "badge-pending") + '">' + escapeHtml(order.status) + '</span></td><td><button class="row-action" data-action="print-purchase-order" data-id="' + escapeHtml(order.id) + '">Print / PDF</button>' + (canReceive ? '<button class="row-action" data-action="receive-purchase-order" data-id="' + escapeHtml(order.id) + '">Receive</button>' : "") + (canReturn ? '<button class="row-action" data-action="return-purchase-order" data-id="' + escapeHtml(order.id) + '">Return</button>' : "") + '</td></tr>';
+      }).join("") : '<tr><td colspan="7"><div class="empty-state">No purchase orders yet. Create an order to begin receiving stock.</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Suppliers</strong><span class="purchase-subline">Balances are opening balance + received goods − payments − returns.</span></div><div class="table-wrap"><table><thead><tr><th>Supplier</th><th>Contact</th><th>Phone</th><th>Balance</th><th></th></tr></thead><tbody>' +
+      (data.suppliers.length ? data.suppliers.map(function (supplier) {
+        return '<tr><td><strong>' + escapeHtml(supplier.name) + '</strong><small class="purchase-subline">' + escapeHtml(supplier.email || supplier.address || "") + '</small></td><td>' + escapeHtml(supplier.contactName || "—") + '</td><td>' + escapeHtml(supplier.phone || "—") + '</td><td><strong>' + money(supplier.balance) + '</strong></td><td><button class="row-action" data-action="pay-supplier" data-id="' + escapeHtml(supplier.id) + '">Record payment</button></td></tr>';
+      }).join("") : '<tr><td colspan="5"><div class="empty-state">No suppliers saved yet.</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Recent goods receipts</strong></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Supplier</th><th>Order</th><th>Reference</th><th>Received value</th></tr></thead><tbody>' +
+      (data.receipts.length ? data.receipts.slice(0, 20).map(function (receipt) {
+        return '<tr><td>' + dateLabel(receipt.receivedAt) + '</td><td>' + escapeHtml(receipt.supplierName) + '</td><td>' + escapeHtml(receipt.purchaseOrderId.slice(0, 8).toUpperCase()) + '</td><td>' + escapeHtml(receipt.reference || "—") + '</td><td>' + money(receipt.total) + '</td></tr>';
+      }).join("") : '<tr><td colspan="5"><div class="empty-state">Goods receipts will appear here after stock is received.</div></td></tr>') +
+      '</tbody></table></div></section>';
+  }
+
+  function billingView() {
+    const data = state.billing;
+    if (!data) {
+      return pageHeading("COUNTER & CASH", "Billing", "Payments, refunds, receipt printing and daily cash closing.", "", "", "") +
+        '<div class="table-panel"><div class="empty-state">' + (state.billingLoading ? "Loading billing records…" : "Billing records have not loaded yet.") + '</div></div>';
+    }
+    const openBalances = data.sales.filter(function (sale) { return sale.balanceDue > 0; }).length;
+    const closing = data.closing;
+    return pageHeading("COUNTER & CASH", "Billing", "Record part-payments, customer returns, print 80mm receipts and close the cash drawer.", "", "", "") +
+      '<section class="stats-grid">' +
+      statCard("Open customer balances", String(openBalances), "LKR", "gold", "Sales with an amount still due") +
+      statCard("Cash received today", money(data.cashSummary.sales), "↗", "green", data.businessDate) +
+      statCard("Cash refunds today", money(data.cashSummary.refunds), "↻", "", "Customer cash refunds") +
+      statCard("Cash supplier payments", money(data.cashSummary.purchases), "↓", "blue", "Cash out of the drawer") +
+      '</section>' +
+      '<section class="panel cash-closing-panel"><div class="panel-heading"><div><h2>Daily cash closing</h2><p>Expected cash = opening float + POS and service cash received − cash refunds − cash supplier payments.</p></div>' +
+      (closing ? '<span class="badge ' + (closing.variance === 0 ? "badge-ok" : "badge-low") + '">Closed · variance ' + money(closing.variance) + '</span>' : '<button class="button button-primary" data-action="close-cash-day">Close today</button>') +
+      '</div>' + (closing ? '<div class="cash-close-summary"><span>Expected ' + money(closing.expectedCash) + '</span><span>Counted ' + money(closing.countedCash) + '</span><span>Opening float ' + money(closing.openingFloat) + '</span></div>' : '<p class="cash-close-note">Today is not closed yet. The closing is one-time per business date.</p>') + '</section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools billing-history-tools"><strong>Sales history</strong><form id="billing-search-form" class="billing-search"><label class="search-field"><span>⌕</span><input id="billing-search" name="search" type="search" maxlength="100" placeholder="Receipt ID or customer" value="' + escapeHtml(state.billingSearch) + '"></label><button class="button button-secondary" type="submit">Search</button>' +
+      (state.billingSearch ? '<button class="button button-quiet" type="button" data-action="clear-billing-search">Show latest</button>' : "") +
+      '</form><span class="purchase-subline">' + (state.billingSearch ? "Up to 200 matching bills" : "Latest 200 bills; search to find older ones") + '</span></div><div class="table-wrap"><table><thead><tr><th>Receipt</th><th>Date</th><th>Customer</th><th>Total</th><th>Paid</th><th>Balance due</th><th>Actions</th></tr></thead><tbody>' +
+      (data.sales.length ? data.sales.map(function (sale) {
+        const returnable = sale.items.some(function (item) { return item.returnableQuantity > 0; });
+        return '<tr><td><strong>' + escapeHtml(sale.id) + '</strong></td><td>' + dateLabel(sale.soldAt) + '</td><td>' + escapeHtml(sale.customer) + '</td><td>' + money(sale.total) + '</td><td>' + money(sale.netPaid) + '</td><td><strong>' + money(sale.balanceDue) + '</strong></td><td><button class="row-action" data-action="print-sale-receipt" data-id="' + escapeHtml(sale.id) + '">Print</button>' +
+          (sale.balanceDue > 0 ? '<button class="row-action" data-action="collect-sale-payment" data-id="' + escapeHtml(sale.id) + '">Payment</button>' : "") +
+          (returnable ? '<button class="row-action" data-action="return-sale" data-id="' + escapeHtml(sale.id) + '">Return</button>' : "") + '</td></tr>';
+      }).join("") : '<tr><td colspan="7"><div class="empty-state">' + (state.billingSearch ? "No sales found for that receipt ID or customer." : "Sales synced from POS will appear here.") + '</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Service invoices</strong><span class="purchase-subline">Final service bills and outstanding customer balances</span></div><div class="table-wrap"><table><thead><tr><th>Invoice / job</th><th>Date</th><th>Customer / vehicle</th><th>Total</th><th>Paid</th><th>Balance due</th><th>Actions</th></tr></thead><tbody>' +
+      (data.serviceInvoices && data.serviceInvoices.length ? data.serviceInvoices.map(function (invoice) {
+        return '<tr><td><strong>' + escapeHtml(invoice.id) + '</strong><small class="purchase-subline">' + escapeHtml(invoice.jobId) + '</small></td><td>' + dateLabel(invoice.issuedAt) + '</td><td>' + escapeHtml(invoice.customer) + '<small class="purchase-subline">' + escapeHtml(invoice.registration) + '</small></td><td>' + money(invoice.total) + '</td><td>' + money(invoice.paidAmount) + '</td><td><strong>' + money(invoice.balanceDue) + '</strong></td><td><button class="row-action" data-action="print-service-invoice" data-id="' + escapeHtml(invoice.id) + '">Print</button>' +
+          (invoice.balanceDue > 0 ? '<button class="row-action" data-action="collect-service-payment" data-id="' + escapeHtml(invoice.id) + '">Payment</button>' : "") + '</td></tr>';
+      }).join("") : '<tr><td colspan="7"><div class="empty-state">Final service bills will appear here after a job is invoiced.</div></td></tr>') +
+      '</tbody></table></div></section>';
+  }
+
+  async function billingRequest(path, body) {
+    const token = localStorage.getItem("torquedesk-token");
+    const response = await fetch(path, {
+      method: body === undefined ? "GET" : "POST",
+      headers: body === undefined ? { "Authorization": "Bearer " + token } : {
+        "Authorization": "Bearer " + token, "Content-Type": "application/json"
+      },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Billing request failed.");
+    return result;
+  }
+
+  async function loadBilling(search) {
+    if (location.protocol === "file:" || !state.currentUser || !["owner", "cashier"].includes(state.currentUser.role)) return;
+    if (search !== undefined) state.billingSearch = search.trim();
+    state.billingLoading = true;
+    try {
+      const query = state.billingSearch ? "?search=" + encodeURIComponent(state.billingSearch) : "";
+      state.billing = await billingRequest("/api/billing" + query);
+    } catch (error) {
+      console.error("Could not load billing records.", error);
+      showToast("Could not load billing records: " + error.message);
+    } finally {
+      state.billingLoading = false;
+      if (state.view === "billing") render();
+    }
+  }
+
+  function collectPaymentModal(sale) {
+    openModal("Record customer payment", sale.id + " · remaining balance " + money(sale.balanceDue), [
+      field("amount", "Payment amount (LKR)", { type: "number", min: 1, max: sale.balanceDue, step: 1 }),
+      field("method", "Payment method", { options: ["Cash", "UPI", "Card", "Other"] }),
+      field("note", "Note", { required: false, full: true })
+    ].join(""), "Save payment", async function (form) {
+      await billingRequest("/api/sales/" + encodeURIComponent(sale.id) + "/payments", {
+        amount: Number(form.get("amount")), method: form.get("method"), note: form.get("note").trim()
+      });
+      await loadBilling();
+      showToast("Customer payment recorded.");
+    });
+  }
+
+  function collectServiceInvoicePaymentModal(invoice) {
+    openModal("Record service payment", invoice.id + " · remaining balance " + money(invoice.balanceDue), [
+      field("amount", "Payment amount (LKR)", { type: "number", min: 1, max: invoice.balanceDue, step: 1 }),
+      field("method", "Payment method", { options: ["Cash", "UPI", "Card", "Other"] }),
+      field("note", "Note", { required: false, full: true })
+    ].join(""), "Save payment", async function (form) {
+      await billingRequest("/api/service/invoices/" + encodeURIComponent(invoice.id) + "/payments", {
+        amount: Number(form.get("amount")), method: form.get("method"), note: form.get("note").trim()
+      });
+      await loadBilling();
+      showToast("Service payment recorded.");
+    });
+  }
+
+  function returnSaleModal(sale) {
+    const items = sale.items.filter(function (item) { return item.returnableQuantity > 0; });
+    const lines = items.map(function (item) {
+      return '<div class="purchase-line"><label class="purchase-item-label">' + escapeHtml(item.productName) + ' · sold ' + item.quantity + ', returnable ' + item.returnableQuantity + '</label>' +
+        '<input type="hidden" name="productId" value="' + escapeHtml(item.productId) + '">' +
+        '<input type="number" name="quantity" min="1" max="' + item.returnableQuantity + '" step="1" placeholder="Qty" aria-label="Return quantity for ' + escapeHtml(item.productName) + '"></div>';
+    }).join("");
+    openModal("Return sale items", sale.id + " · total " + money(sale.total) + ". If goods are not resellable, leave restock unchecked.", [
+      field("reason", "Return reason", { full: true }),
+      field("method", "Refund method", { options: ["Cash", "UPI", "Card", "Other"] }),
+      '<div class="form-field"><label class="checkbox-field"><input type="checkbox" name="restock" checked> Restock resellable goods</label></div>',
+      '<div class="form-field full"><label>Returned quantities · leave blank for items not returned</label>' + lines + '</div>'
+    ].join(""), "Save return", async function (form) {
+      const productIds = form.getAll("productId");
+      const quantities = form.getAll("quantity");
+      const returnItems = productIds.map(function (productId, index) {
+        return { productId: productId, quantity: Number(quantities[index]) };
+      }).filter(function (item) { return Number.isInteger(item.quantity) && item.quantity > 0; });
+      if (!returnItems.length) {
+        showToast("Enter a quantity for at least one returned item.");
+        return false;
+      }
+      const result = await billingRequest("/api/sales/" + encodeURIComponent(sale.id) + "/returns", {
+        reason: form.get("reason").trim(), method: form.get("method"),
+        restock: form.get("restock") === "on", items: returnItems
+      });
+      await loadBilling();
+      showToast("Return saved. Refund: " + money(result.refundAmount) + ".");
+    });
+  }
+
+  function closeCashModal() {
+    const data = state.billing;
+    openModal("Close cash drawer", "Business date " + data.businessDate + ". Expected balance is calculated on the server.", [
+      field("openingFloat", "Opening float (LKR)", { type: "number", min: 0, step: 1, value: 0 }),
+      field("countedCash", "Counted cash (LKR)", { type: "number", min: 0, step: 1, value: 0 }),
+      field("note", "Closing note", { required: false, textarea: true, full: true })
+    ].join(""), "Close day", async function (form) {
+      const result = await billingRequest("/api/cash-closes", {
+        businessDate: data.businessDate,
+        openingFloat: Number(form.get("openingFloat")),
+        countedCash: Number(form.get("countedCash")),
+        note: form.get("note").trim()
+      });
+      await loadBilling();
+      showToast("Cash closed. Variance: " + money(result.variance) + ".");
+    });
+  }
+
+  function openPrintWindow(title, paper, features) {
+    const nativeBridge = window.TorqueDeskAndroid;
+    if (nativeBridge && typeof nativeBridge.printHtml === "function") {
+      let documentHtml = "";
+      return {
+        opener: null,
+        document: {
+          write: function (html) { documentHtml = html; },
+          close: function () {
+            try {
+              nativeBridge.printHtml(title, documentHtml, paper);
+            } catch (error) {
+              console.error("Android print dialog could not be opened.", error);
+              showToast("Could not open the Android print dialog: " + error.message);
+            }
+          }
+        },
+        focus: function () {},
+        print: function () {}
+      };
+    }
+    return window.open("", "_blank", features);
+  }
+
+  function saveFileFromBlob(blob, filename) {
+    const nativeBridge = window.TorqueDeskAndroid;
+    if (nativeBridge && typeof nativeBridge.saveBase64File === "function") {
+      const reader = new FileReader();
+      reader.addEventListener("error", function () {
+        showToast("Could not prepare the file for saving.");
+      });
+      reader.addEventListener("load", function () {
+        const dataUrl = String(reader.result || "");
+        const separator = dataUrl.indexOf(",");
+        if (separator < 0) {
+          showToast("Could not prepare the file for saving.");
+          return;
+        }
+        try {
+          nativeBridge.saveBase64File(filename, blob.type.split(";")[0] || "application/octet-stream", dataUrl.slice(separator + 1));
+        } catch (error) {
+          console.error("Android file save dialog could not be opened.", error);
+          showToast("Could not open the Android save dialog: " + error.message);
+        }
+      });
+      reader.readAsDataURL(blob);
+      return;
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    link.click();
+    setTimeout(function () { URL.revokeObjectURL(objectUrl); }, 1000);
+  }
+
+  function printSaleReceipt(sale) {
+    const receiptWindow = openPrintWindow(sale.id, "receipt", "width=420,height=700");
+    if (!receiptWindow) {
+      showToast("Allow pop-ups to print receipts.");
+      return;
+    }
+    receiptWindow.opener = null;
+    const rows = sale.items.map(function (item) {
+      const lineTotal = Number.isSafeInteger(item.lineTotal) ? item.lineTotal : item.quantity * item.unitPrice;
+      return '<tr><td>' + escapeHtml(item.productName) + '<br>' + item.quantity + ' × ' + money(item.unitPrice) +
+        (item.taxPercent ? ' · ' + item.taxPercent + '% tax' : "") + '</td><td>' + money(lineTotal) + '</td></tr>';
+    }).join("");
+    const taxRows = sale.taxMode && sale.taxMode !== "disabled"
+      ? '<tr><td>Subtotal before tax</td><td>' + money(sale.subtotal) + '</td></tr><tr><td>Tax</td><td>' + money(sale.taxTotal) + (sale.taxMode === "inclusive" ? " included" : "") + '</td></tr>'
+      : "";
+    receiptWindow.document.write('<!doctype html><html><head><meta charset="utf-8"><title>' + escapeHtml(sale.id) + '</title><style>@page{size:80mm auto;margin:3mm}body{width:74mm;margin:0 auto;color:#111;font:12px Arial,sans-serif}h1,p{text-align:center;margin:5px 0}h1{font-size:16px}hr{border:0;border-top:1px dashed #555;margin:8px 0}table{width:100%;border-collapse:collapse}td{padding:4px 0;vertical-align:top}td:last-child{text-align:right;white-space:nowrap}.total{font-weight:bold;font-size:14px}@media print{body{width:74mm}}</style></head><body><h1>Sales receipt</h1><p>TorqueDesk</p><hr><p>' + escapeHtml(sale.id) + '<br>' + escapeHtml(new Date(sale.soldAt).toLocaleString()) + '<br>' + escapeHtml(sale.customer) + '</p><hr><table>' + rows + '</table><hr><table>' + taxRows + '<tr class="total"><td>Total</td><td>' + money(sale.total) + '</td></tr><tr><td>Paid</td><td>' + money(sale.netPaid) + '</td></tr><tr class="total"><td>Balance due</td><td>' + money(sale.balanceDue) + '</td></tr></table><hr><p>Thank you</p></body></html>');
+    receiptWindow.document.close();
+    setTimeout(function () { receiptWindow.focus(); receiptWindow.print(); }, 250);
+  }
+
+  function printServiceInvoice(invoice) {
+    const receiptWindow = openPrintWindow(invoice.id, "receipt", "width=420,height=700");
+    if (!receiptWindow) {
+      showToast("Allow pop-ups to print service receipts.");
+      return;
+    }
+    receiptWindow.opener = null;
+    const rows = invoice.items.map(function (item) {
+      return '<tr><td>' + escapeHtml(item.description) + '<br>' + item.quantity + ' × ' + money(item.unitPrice) +
+        (item.taxPercent ? ' · ' + item.taxPercent + '% tax' : "") +
+        '</td><td>' + money(Number.isSafeInteger(item.lineTotal) ? item.lineTotal : item.quantity * item.unitPrice) + '</td></tr>';
+    }).join("");
+    const taxRows = invoice.taxMode && invoice.taxMode !== "disabled"
+      ? '<tr><td>Subtotal before tax</td><td>' + money(invoice.subtotal) + '</td></tr><tr><td>Tax</td><td>' + money(invoice.taxTotal) + (invoice.taxMode === "inclusive" ? " included" : "") + '</td></tr>'
+      : "";
+    receiptWindow.document.write('<!doctype html><html><head><meta charset="utf-8"><title>' + escapeHtml(invoice.id) + '</title><style>@page{size:80mm auto;margin:3mm}body{width:74mm;margin:0 auto;color:#111;font:12px Arial,sans-serif}h1,p{text-align:center;margin:5px 0}h1{font-size:16px}hr{border:0;border-top:1px dashed #555;margin:8px 0}table{width:100%;border-collapse:collapse}td{padding:4px 0;vertical-align:top}td:last-child{text-align:right;white-space:nowrap}.total{font-weight:bold;font-size:14px}@media print{body{width:74mm}}</style></head><body><h1>Service receipt</h1><p>TorqueDesk</p><hr><p>' + escapeHtml(invoice.id) + '<br>Job ' + escapeHtml(invoice.jobId) + '<br>' + escapeHtml(new Date(invoice.issuedAt).toLocaleString()) + '<br>' + escapeHtml(invoice.customer) + '<br>' + escapeHtml(invoice.registration) + '</p><hr><table>' + rows + '</table><hr><table>' + taxRows + '<tr><td>Total</td><td>' + money(invoice.total) + '</td></tr><tr><td>Paid</td><td>' + money(invoice.paidAmount) + '</td></tr><tr class="total"><td>Balance due</td><td>' + money(invoice.balanceDue) + '</td></tr></table><hr><p>Thank you</p></body></html>');
+    receiptWindow.document.close();
+    setTimeout(function () { receiptWindow.focus(); receiptWindow.print(); }, 250);
+  }
+
+  function printPurchaseOrder(order) {
+    const supplier = state.purchasing && state.purchasing.suppliers.find(function (item) {
+      return item.id === order.supplierId;
+    });
+    if (!supplier) {
+      showToast("Supplier details for this purchase order could not be found.");
+      return;
+    }
+    const printWindow = openPrintWindow("Purchase order " + order.id, "a4", "");
+    if (!printWindow) {
+      showToast("Allow pop-ups to print or save this purchase order as PDF.");
+      return;
+    }
+    printWindow.opener = null;
+    const rows = order.items.map(function (item, index) {
+      return '<tr><td>' + (index + 1) + '</td><td>' + escapeHtml(item.sku) + '</td><td>' + escapeHtml(item.productName) +
+        '</td><td class="number">' + item.quantity + '</td><td class="number">' + money(item.unitCost) +
+        '</td><td class="number">' + money(item.quantity * item.unitCost) + '</td></tr>';
+    }).join("");
+    const expectedDate = order.expectedAt ? new Date(order.expectedAt).toLocaleDateString("en-LK") : "Not specified";
+    const notes = order.notes ? '<div class="notes"><strong>Notes</strong><br>' + escapeHtml(order.notes) + '</div>' : "";
+    printWindow.document.write('<!doctype html><html><head><meta charset="utf-8"><title>Purchase order ' +
+      escapeHtml(order.id) + '</title><style>@page{size:A4;margin:16mm}*{box-sizing:border-box}body{margin:0;color:#242832;font:12px Arial,sans-serif}header{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #333;padding-bottom:14px}h1{margin:0;font-size:24px}h2{margin:0 0 7px;font-size:13px}.muted{color:#626875;font-size:10px;line-height:1.55}.order-id{text-align:right;font-size:11px;line-height:1.6}.details{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin:22px 0}.details p{margin:3px 0}.notes{margin:14px 0;padding:10px;border:1px solid #ddd;white-space:pre-wrap}.notes:empty{display:none}table{width:100%;border-collapse:collapse;font-size:10px}th,td{padding:9px 7px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}th{background:#f1f2f4;font-size:9px;text-transform:uppercase}.number{text-align:right;white-space:nowrap}.total{display:flex;justify-content:flex-end;gap:30px;margin:16px 7px;font-size:15px;font-weight:bold}.foot{margin-top:42px;padding-top:12px;border-top:1px solid #bbb;color:#626875;font-size:9px}.signatures{display:grid;grid-template-columns:1fr 1fr;gap:50px;margin-top:35px}.signatures span{padding-top:7px;border-top:1px solid #777}@media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}}</style></head><body><header><div><h1>Purchase Order</h1><div class="muted">Prepared in TorqueDesk · Supplier copy</div></div><div class="order-id"><strong>PO ' +
+      escapeHtml(order.id.slice(0, 8).toUpperCase()) + '</strong><br>Order date: ' + escapeHtml(new Date(order.orderedAt).toLocaleDateString("en-LK")) +
+      '<br>Expected delivery: ' + escapeHtml(expectedDate) + '<br>Status: ' + escapeHtml(order.status) +
+      '</div></header><section class="details"><div><h2>Supplier</h2><p><strong>' + escapeHtml(supplier.name) +
+      '</strong></p><p class="muted">' + escapeHtml(supplier.contactName || "") + '</p><p class="muted">' +
+      escapeHtml(supplier.phone || "") + '</p><p class="muted">' + escapeHtml(supplier.email || "") +
+      '</p><p class="muted">' + escapeHtml(supplier.address || "") + '</p></div><div><h2>Order details</h2><p class="muted">Currency: LKR</p><p class="muted">Please supply the items and quantities listed below.</p></div></section><table><thead><tr><th>#</th><th>SKU</th><th>Part description</th><th class="number">Qty</th><th class="number">Unit cost</th><th class="number">Line total</th></tr></thead><tbody>' +
+      rows + '</tbody></table><div class="total"><span>Order total</span><span>' + money(order.orderedTotal) +
+      '</span></div>' + notes + '<div class="signatures"><span>Supplier confirmation / date</span><span>Received by / date</span></div><footer class="foot">This purchase order is a request to supply goods; it is not an invoice or proof of payment.</footer></body></html>');
+    printWindow.document.close();
+    setTimeout(function () { printWindow.focus(); printWindow.print(); }, 250);
+  }
+
+  function serviceView() {
+    const data = state.service;
+    const importTools = state.currentUser && state.currentUser.role === "owner"
+      ? '<div class="table-tools"><button class="button button-secondary" data-action="download-customer-vehicle-template">Download CSV template</button><button class="button button-primary" data-action="choose-customer-vehicle-import">Import customers &amp; vehicles</button><input id="vehicle-import-file" type="file" accept=".csv,text/csv" hidden></div>'
+      : "";
+    const heading = pageHeading("WORKSHOP HISTORY", "Vehicles & claims", "Search vehicle history by registration, customer or phone; manage claims, reminders and job photos.", "", "", "") + importTools;
+    if (!data) {
+      return heading + '<div class="table-panel"><div class="empty-state">' + (state.serviceLoading ? "Loading service records…" : "Service records have not loaded yet.") + '</div></div>';
+    }
+    return heading +
+      '<div class="table-tools service-search"><label class="search-field"><span>⌕</span><input id="service-search" type="search" placeholder="Registration, customer or phone" value="' + escapeHtml(state.serviceSearch) + '"></label><button class="button button-secondary" data-action="search-service">Search</button><button class="button button-quiet" data-action="clear-service-search">Show all</button></div>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Vehicle record</strong></div><div class="table-wrap"><table><thead><tr><th>Registration</th><th>Customer</th><th>Phone</th><th>Vehicle</th><th>Odometer</th></tr></thead><tbody>' +
+      (data.vehicles.length ? data.vehicles.map(function (vehicle) {
+        return '<tr><td><strong>' + escapeHtml(vehicle.registration) + '</strong></td><td>' + escapeHtml(vehicle.customer) + '</td><td>' + escapeHtml(vehicle.phone) + '</td><td>' + escapeHtml(vehicle.vehicle) + '</td><td>' + Number(vehicle.currentMileage).toLocaleString("en-LK") + ' km</td></tr>';
+      }).join("") : '<tr><td colspan="5"><div class="empty-state">' + (state.serviceSearch ? "No vehicle found for that registration." : "Vehicle records are created from service job cards.") + '</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Service history</strong><span class="purchase-subline">' + data.jobs.length + ' matching job cards</span></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Job</th><th>Vehicle / concern</th><th>Odometer</th><th>Mechanic</th><th>Estimate / final bill</th><th></th></tr></thead><tbody>' +
+      (data.jobs.length ? data.jobs.map(function (job) {
+        return '<tr><td>' + dateLabel(job.createdAt) + '</td><td>' + escapeHtml(job.id) + '</td><td><strong>' + escapeHtml(job.vehicle) + '</strong><small class="purchase-subline">' + escapeHtml(job.concern) + '</small></td><td>' + Number(job.odometerKm || 0).toLocaleString("en-LK") + ' km</td><td>' + escapeHtml(job.mechanic) + '</td><td>' + money(job.invoice ? job.invoice.total : job.estimate) + (job.invoice ? '<small class="purchase-subline">Final invoice</small>' : '<small class="purchase-subline">Estimate only</small>') + '</td><td><button class="row-action" data-action="create-service-claim" data-id="' + escapeHtml(job.id) + '">Claim</button><button class="row-action" data-action="create-service-reminder" data-id="' + escapeHtml(job.id) + '">Reminder</button><button class="row-action" data-action="job-photos" data-id="' + escapeHtml(job.id) + '">Photos (' + (job.photoCount || 0) + ')</button></td></tr>';
+      }).join("") : '<tr><td colspan="7"><div class="empty-state">No service visits are recorded for this vehicle.</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Warranty & free-service claims</strong></div><div class="table-wrap"><table><thead><tr><th>Created</th><th>Job</th><th>Registration</th><th>Type</th><th>Reference</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>' +
+      (data.claims.length ? data.claims.map(function (claim) {
+        return '<tr><td>' + dateLabel(claim.createdAt) + '</td><td>' + escapeHtml(claim.jobId) + '</td><td>' + escapeHtml(claim.registration) + '</td><td>' + escapeHtml(claim.claimType) + '</td><td>' + escapeHtml(claim.claimReference || "—") + '</td><td>' + money(claim.amount) + '</td><td><span class="badge ' + (claim.status === "Approved" || claim.status === "Paid" ? "badge-ok" : claim.status === "Rejected" ? "badge-out" : "badge-pending") + '">' + escapeHtml(claim.status) + '</span></td><td><button class="row-action" data-action="update-service-claim" data-id="' + escapeHtml(claim.id) + '">Update</button></td></tr>';
+      }).join("") : '<tr><td colspan="8"><div class="empty-state">Claims will be listed here.</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Service reminders</strong><span class="purchase-subline">Consent is recorded; message delivery requires an SMS/WhatsApp provider.</span></div><div class="table-wrap"><table><thead><tr><th>Due</th><th>Registration</th><th>Customer</th><th>Phone</th><th>Consent</th><th>Status</th><th></th></tr></thead><tbody>' +
+      (data.reminders.length ? data.reminders.map(function (reminder) {
+        const due = reminder.dueAt ? dateLabel(reminder.dueAt) : "Mileage " + Number(reminder.dueMileage).toLocaleString("en-LK") + " km";
+        return '<tr><td>' + due + '</td><td>' + escapeHtml(reminder.registration) + '</td><td>' + escapeHtml(reminder.customer) + '</td><td>' + escapeHtml(reminder.phone) + '</td><td>' + (reminder.consent ? "Yes" : "No") + '</td><td>' + escapeHtml(reminder.status) + '</td><td>' + (reminder.status === "Pending" ? '<button class="row-action" data-action="complete-service-reminder" data-id="' + escapeHtml(reminder.id) + '">Mark handled</button>' : "") + '</td></tr>';
+      }).join("") : '<tr><td colspan="7"><div class="empty-state">No service reminders yet.</div></td></tr>') +
+      '</tbody></table></div></section>';
+  }
+
+  function reportsView() {
+    const report = state.reports;
+    const controls = '<div class="table-tools report-filters"><label>From <input id="report-from" type="date" value="' + escapeHtml(state.reportFrom) + '"></label><label>To <input id="report-to" type="date" value="' + escapeHtml(state.reportTo) + '"></label><button class="button button-primary" data-action="run-report">Run report</button></div>';
+    if (!report) {
+      return pageHeading("BUSINESS PERFORMANCE", "Reports", "Revenue, gross profit, stock movement and technician performance.", "", "", "") +
+        controls + '<div class="table-panel"><div class="empty-state">' + (state.reportsLoading ? "Building reports…" : "Choose a date range and run a report.") + '</div></div>';
+    }
+    const summary = report.summary;
+    return pageHeading("BUSINESS PERFORMANCE", "Reports", "Date range " + report.from + " to " + report.to + ". Service margin subtracts issued part cost but not mechanic wages.", "", "", "") +
+      controls +
+      '<section class="stats-grid">' +
+      statCard("Net POS revenue", money(summary.netRevenue), "↗", "green", money(summary.customerReturns) + " customer returns") +
+      statCard("POS gross profit", money(summary.grossProfit), "LKR", "blue", "Estimated from captured part costs") +
+      statCard("Payments collected", money(summary.paymentsCollected), "↓", "", summary.saleCount + " sales recorded") +
+      statCard("Tax collected", money(summary.taxCollected), "%", "gold", "POS and service invoices, less POS return tax") +
+      statCard("Service revenue", money(summary.serviceRevenue), "⚙", "green", summary.serviceInvoiceCount + " final invoices") +
+      statCard("Service parts cost", money(summary.servicePartCost), "▦", "gold", "Cost of parts issued to billed jobs") +
+      statCard("Service margin", money(summary.serviceGrossProfit), "LKR", "blue", "Before mechanic wages and overhead") +
+      statCard("Service payments", money(summary.servicePaymentsCollected), "↓", "", "Collected in selected period") +
+      '</section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Revenue and cost summary</strong></div><div class="table-wrap"><table><tbody>' +
+      '<tr><td>Gross POS sales (including tax)</td><td>' + money(summary.grossSales) + '</td></tr><tr><td>Customer returns (including tax)</td><td>− ' + money(summary.customerReturns) + '</td></tr><tr><td>Tax collected, less POS return tax</td><td>' + money(summary.taxCollected) + '</td></tr><tr><td>Net POS revenue (excluding tax)</td><td>' + money(summary.netRevenue) + '</td></tr><tr><td>POS cost of goods sold (estimated)</td><td>− ' + money(summary.costOfGoodsSold) + '</td></tr><tr><td><strong>POS gross profit (estimated)</strong></td><td><strong>' + money(summary.grossProfit) + '</strong></td></tr><tr><td>Final service invoices (excluding tax)</td><td>' + money(summary.serviceRevenue) + '</td></tr><tr><td>Service parts cost</td><td>− ' + money(summary.servicePartCost) + '</td></tr><tr><td><strong>Service margin before mechanic wages</strong></td><td><strong>' + money(summary.serviceGrossProfit) + '</strong></td></tr><tr><td><strong>Combined gross profit before mechanic wages</strong></td><td><strong>' + money(summary.combinedGrossProfitBeforeLabourCost) + '</strong></td></tr></tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Technician performance</strong><span class="purchase-subline">Completed job cards and final invoices in selected range</span></div><div class="table-wrap"><table><thead><tr><th>Technician</th><th>Completed jobs</th><th>Job estimate total</th><th>Final service invoices</th></tr></thead><tbody>' +
+      (report.technicians.length ? report.technicians.map(function (technician) {
+        return '<tr><td>' + escapeHtml(technician.mechanic) + '</td><td>' + technician.completedJobs + '</td><td>' + money(technician.estimateTotal) + '</td><td>' + money(technician.invoicedTotal) + '</td></tr>';
+      }).join("") : '<tr><td colspan="4"><div class="empty-state">No completed jobs in this date range.</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Fast-moving parts</strong><span class="purchase-subline">Units sold during selected range</span></div><div class="table-wrap"><table><thead><tr><th>Part</th><th>SKU</th><th>Sold</th><th>Current stock</th></tr></thead><tbody>' +
+      (report.fastMoving.length ? report.fastMoving.map(function (item) {
+        return '<tr><td>' + escapeHtml(item.name) + '</td><td>' + escapeHtml(item.sku) + '</td><td>' + item.quantitySold + '</td><td>' + item.currentStock + '</td></tr>';
+      }).join("") : '<tr><td colspan="4"><div class="empty-state">No POS sales in this date range.</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Dead stock</strong><span class="purchase-subline">In-stock parts with no sale in the 90 days before report end date</span></div><div class="table-wrap"><table><thead><tr><th>Part</th><th>SKU</th><th>Stock</th><th>Rack</th></tr></thead><tbody>' +
+      (report.deadStock.length ? report.deadStock.slice(0, 30).map(function (item) {
+        return '<tr><td>' + escapeHtml(item.name) + '</td><td>' + escapeHtml(item.sku) + '</td><td>' + item.stock + '</td><td>' + escapeHtml(item.rack) + '</td></tr>';
+      }).join("") : '<tr><td colspan="4"><div class="empty-state">No dead stock found.</div></td></tr>') +
+      '</tbody></table></div></section>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Stock movement</strong><span class="purchase-subline">Showing up to 200 transactions</span></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Part</th><th>Movement</th><th>Quantity</th><th>Cost value</th><th>Reference</th></tr></thead><tbody>' +
+      (report.stockMovements.length ? report.stockMovements.map(function (movement) {
+        return '<tr><td>' + dateLabel(movement.createdAt) + '</td><td>' + escapeHtml(movement.productName) + '</td><td>' + escapeHtml(movement.movementType) + '</td><td>' + (movement.quantity > 0 ? "+" : "") + movement.quantity + '</td><td>' + money(movement.value) + '</td><td>' + escapeHtml(movement.referenceId) + '</td></tr>';
+      }).join("") : '<tr><td colspan="6"><div class="empty-state">No stock movements in this date range.</div></td></tr>') +
+      '</tbody></table></div></section>';
+  }
+
+  async function loadReports(from, to) {
+    if (location.protocol === "file:" || !state.currentUser || state.currentUser.role !== "owner") return;
+    if (from != null) state.reportFrom = from;
+    if (to != null) state.reportTo = to;
+    state.reportsLoading = true;
+    try {
+      const query = "?from=" + encodeURIComponent(state.reportFrom) + "&to=" + encodeURIComponent(state.reportTo);
+      state.reports = await billingRequest("/api/reports" + query);
+    } catch (error) {
+      console.error("Could not load business reports.", error);
+      showToast("Could not load reports: " + error.message);
+    } finally {
+      state.reportsLoading = false;
+      if (state.view === "reports") render();
+    }
+  }
+
+  async function serviceRequest(path, body) {
+    const token = localStorage.getItem("torquedesk-token");
+    const response = await fetch(path, {
+      method: body === undefined ? "GET" : "POST",
+      headers: body === undefined ? { "Authorization": "Bearer " + token } : {
+        "Authorization": "Bearer " + token, "Content-Type": "application/json"
+      },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error([result.error || "Service request failed."]
+      .concat(Array.isArray(result.errors) ? result.errors : []).join(" "));
+    return result;
+  }
+
+  async function loadService(registration) {
+    if (location.protocol === "file:" || !state.currentUser || !["owner", "supervisor"].includes(state.currentUser.role)) return;
+    state.serviceLoading = true;
+    if (registration != null) state.serviceSearch = registration.trim().toUpperCase();
+    try {
+      const query = state.serviceSearch ? "?search=" + encodeURIComponent(state.serviceSearch) : "";
+      state.service = await serviceRequest("/api/service" + query);
+    } catch (error) {
+      console.error("Could not load vehicle service history.", error);
+      showToast("Could not load service records: " + error.message);
+    } finally {
+      state.serviceLoading = false;
+      if (state.view === "service") render();
+    }
+  }
+
+    function parseCsvRecords(text) {
+      const source = String(text || "").replace(/^\uFEFF/, "");
+      const rows = [];
+      let row = [];
+      let value = "";
+      let quoted = false;
+      for (let index = 0; index < source.length; index += 1) {
+        const character = source[index];
+        if (quoted) {
+          if (character === '"' && source[index + 1] === '"') {
+            value += '"';
+            index += 1;
+          } else if (character === '"') {
+            quoted = false;
+          } else {
+            value += character;
+          }
+        } else if (character === '"' && value.length === 0) {
+          quoted = true;
+        } else if (character === ",") {
+          row.push(value);
+          value = "";
+        } else if (character === "\r" || character === "\n") {
+          if (character === "\r" && source[index + 1] === "\n") index += 1;
+          row.push(value);
+          if (row.some(function (cell) { return cell.trim() !== ""; })) rows.push(row);
+          row = [];
+          value = "";
+        } else {
+          value += character;
+        }
+      }
+      if (quoted) throw new Error("CSV has an unclosed quoted field.");
+      row.push(value);
+      if (row.some(function (cell) { return cell.trim() !== ""; })) rows.push(row);
+      return rows;
+    }
+
+    function downloadCustomerVehicleTemplate() {
+      const csv = "registration,customer_name,phone,vehicle_make_model,current_mileage\r\n";
+      saveFileFromBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), "torquedesk-customer-vehicle-template.csv");
+    }
+
+    async function importCustomerVehicleCsv(input) {
+      const file = input.files && input.files[0];
+      input.value = "";
+      if (!file) return;
+      if (file.size > 1_000_000) {
+        showToast("CSV must be 1 MB or smaller.");
+        return;
+      }
+      try {
+        const records = parseCsvRecords(await file.text());
+        if (records.length < 2) throw new Error("CSV needs a header row and at least one vehicle record.");
+        const headerAliases = {
+          registration: ["registration", "registration_number", "vehicle_registration", "reg_no", "reg_number"],
+          customer: ["customer_name", "customer", "name"],
+          phone: ["phone", "phone_number", "mobile", "mobile_number"],
+          vehicle: ["vehicle_make_model", "vehicle_model", "make_model", "vehicle", "model"],
+          currentMileage: ["current_mileage", "mileage", "odometer", "odometer_km", "current_km"]
+        };
+        const headerKeys = records[0].map(function (header) {
+          return header.trim().toLowerCase().replace(/[\s-]+/g, "_");
+        });
+        const columns = {};
+        Object.keys(headerAliases).forEach(function (fieldName) {
+          columns[fieldName] = headerKeys.findIndex(function (header) {
+            return headerAliases[fieldName].includes(header);
+          });
+        });
+        const missing = ["registration", "customer", "vehicle"].filter(function (fieldName) {
+          return columns[fieldName] < 0;
+        });
+        if (missing.length) {
+          throw new Error("Missing required CSV columns: " + missing.join(", ") + ". Download the template for the expected format.");
+        }
+        const rows = records.slice(1).map(function (record) {
+          function cell(fieldName) {
+            const column = columns[fieldName];
+            return column < 0 ? "" : String(record[column] || "").trim();
+          }
+          return {
+            registration: cell("registration"),
+            customer: cell("customer"),
+            phone: cell("phone"),
+            vehicle: cell("vehicle"),
+            currentMileage: cell("currentMileage")
+          };
+        });
+        const preview = await serviceRequest("/api/vehicles/import/preview", { rows: rows });
+        const firstRows = preview.rows.slice(0, 10).map(function (row) {
+          return "<tr><td>" + escapeHtml(row.registration) + "</td><td>" + escapeHtml(row.customer) +
+            "</td><td>" + escapeHtml(row.phone) + "</td><td>" + escapeHtml(row.vehicle) + "</td><td>" +
+            (row.existing ? "Update" : "New") + (row.mileagePreserved ? " · keep " + Number(row.savedMileage).toLocaleString("en-LK") + " km" : "") +
+            "</td></tr>";
+        }).join("");
+        const summary = '<div class="form-field full"><p><strong>' + preview.rowCount + '</strong> rows · <strong>' +
+          preview.newCount + '</strong> new vehicles · <strong>' + preview.updateCount + '</strong> existing vehicles to update.</p>' +
+          (preview.mileagePreservedCount ? '<p class="form-help">' + preview.mileagePreservedCount + ' existing vehicle(s) have a higher mileage than the CSV; their higher saved mileage will be kept.</p>' : "") +
+          '<p class="form-help">Existing vehicle contact/model details will be updated. Service jobs, invoices, claims and reminders will not be changed.</p></div>' +
+          '<div class="form-field full"><details><summary>Preview first ' + Math.min(preview.rows.length, 10) + ' rows</summary><div class="table-wrap"><table><thead><tr><th>Registration</th><th>Customer</th><th>Phone</th><th>Vehicle</th><th>Action</th></tr></thead><tbody>' +
+          firstRows + '</tbody></table></div></details></div>';
+        openModal("Preview customer & vehicle import", escapeHtml(file.name), [summary].join(""), "Import records", async function () {
+          const result = await serviceRequest("/api/vehicles/import", { rows: rows });
+          await loadService("");
+          showToast("Import complete: " + result.inserted + " new, " + result.updated + " updated.");
+        });
+      } catch (error) {
+        console.error("Customer and vehicle CSV import failed.", error);
+        showToast("Could not preview CSV: " + error.message);
+      }
+  }
+
+  function createServiceClaimModal(job) {
+    openModal("Create service claim", job.id + " · " + job.registration, [
+      field("claimType", "Claim type", { options: ["Warranty", "Free service"] }),
+      field("claimReference", "Claim reference", { required: false }),
+      field("amount", "Claim amount (LKR)", { type: "number", min: 0, step: 1, value: 0 }),
+      field("notes", "Notes", { required: false, textarea: true, full: true })
+    ].join(""), "Save claim", async function (form) {
+      await serviceRequest("/api/service/claims", {
+        jobId: job.id, claimType: form.get("claimType"), claimReference: form.get("claimReference").trim(),
+        amount: Number(form.get("amount")), notes: form.get("notes").trim()
+      });
+      await loadService(state.serviceSearch);
+      showToast("Service claim saved as Draft.");
+    });
+  }
+
+  function updateServiceClaimModal(claim) {
+    openModal("Update service claim", claim.jobId + " · " + claim.claimType, [
+      field("status", "Claim status", { options: [claim.status, "Draft", "Submitted", "Approved", "Rejected", "Paid"].filter(function (value, index, list) { return list.indexOf(value) === index; }) }),
+      field("notes", "Notes", { required: false, textarea: true, full: true, value: claim.notes || "" })
+    ].join(""), "Save status", async function (form) {
+      await serviceRequest("/api/service/claims/" + encodeURIComponent(claim.id) + "/status", {
+        status: form.get("status"), notes: form.get("notes").trim()
+      });
+      await loadService(state.serviceSearch);
+      showToast("Claim status updated.");
+    });
+  }
+
+  function createServiceReminderModal(job) {
+    openModal("Create service reminder", job.registration + " · " + job.customer, [
+      field("customer", "Customer", { value: job.customer }),
+      field("phone", "Phone number", { type: "tel", value: job.phone }),
+      field("dueDate", "Next service date", { type: "date", required: false }),
+      field("dueMileage", "Estimated mileage (km)", { type: "number", min: 0, step: 1, required: false }),
+      '<div class="form-field full"><label class="checkbox-field"><input type="checkbox" name="consent"> Customer consented to service reminders</label></div>',
+      field("notes", "Notes", { required: false, textarea: true, full: true })
+    ].join(""), "Save reminder", async function (form) {
+      const dueDate = form.get("dueDate");
+      const dueAt = dueDate ? Date.parse(dueDate + "T12:00:00") : null;
+      const mileageText = form.get("dueMileage");
+      const dueMileage = mileageText ? Number(mileageText) : null;
+      if (dueAt == null && dueMileage == null) {
+        showToast("Add a date or estimated mileage for this reminder.");
+        return false;
+      }
+      await serviceRequest("/api/service/reminders", {
+        registration: job.registration, customer: form.get("customer").trim(),
+        phone: form.get("phone").trim(), dueAt: dueAt, dueMileage: dueMileage,
+        consent: form.get("consent") === "on", notes: form.get("notes").trim()
+      });
+      await loadService(state.serviceSearch);
+      showToast("Reminder saved. Sending requires a configured messaging provider.");
+    });
+  }
+
+  function photoFileToDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      const image = new Image();
+      const reader = new FileReader();
+      reader.onerror = function () { reject(new Error("Could not read the selected photo.")); };
+      reader.onload = function () {
+        image.onerror = function () { reject(new Error("Selected photo could not be decoded.")); };
+        image.onload = function () {
+          const scale = Math.min(1, 1280 / Math.max(image.naturalWidth, image.naturalHeight));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+          canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+          let quality = 0.82;
+          function encode() {
+            canvas.toBlob(function (blob) {
+              if (!blob) { reject(new Error("Photo compression failed.")); return; }
+              if (blob.size > 700000 && quality > 0.45) {
+                quality -= 0.1;
+                encode();
+                return;
+              }
+              if (blob.size > 700000) { reject(new Error("Photo is too large to upload.")); return; }
+              const output = new FileReader();
+              output.onerror = function () { reject(new Error("Could not prepare the compressed photo.")); };
+              output.onload = function () { resolve(output.result); };
+              output.readAsDataURL(blob);
+            }, "image/jpeg", quality);
+          }
+          encode();
+        };
+        image.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function jobPhotosModal(job) {
+    try {
+      const result = await serviceRequest("/api/service/jobs/" + encodeURIComponent(job.id) + "/photos");
+      const content = result.photos.length
+        ? result.photos.map(function (photo) {
+          const safeName = String(photo.fileName || "vehicle-photo.jpg")
+            .split(/[\\/]/).pop().replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 120);
+          const downloadName = safeName && safeName !== "." && safeName !== ".." ? safeName : "vehicle-photo.jpg";
+          return '<figure class="job-photo"><img src="' + escapeHtml(photo.dataUrl) + '" alt="' + escapeHtml(photo.caption || "Vehicle photo") + '"><figcaption>' + escapeHtml(photo.caption || photo.fileName) + '</figcaption><a class="job-photo-download" href="' + escapeHtml(photo.dataUrl) + '" download="' + escapeHtml(downloadName) + '" data-action="download-job-photo">Download photo</a></figure>';
+        }).join("")
+        : '<div class="empty-state">No photos are attached to this job card.</div>';
+      openModal("Job photos", job.id + " · " + job.registration + " · compressed JPEG up to 700 KB.", [
+        '<div class="job-photo-gallery full">' + content + '</div>',
+        '<div class="form-field full"><label for="job-photo-file">Add vehicle photo</label><input id="job-photo-file" name="photo" type="file" accept="image/*" capture="environment" required></div>',
+        field("caption", "Caption", { required: false, full: true })
+      ].join(""), "Upload photo", async function (form) {
+        const file = form.get("photo");
+        if (!file || !file.size) {
+          showToast("Choose a vehicle photo first.");
+          return false;
+        }
+        const dataUrl = await photoFileToDataUrl(file);
+        await serviceRequest("/api/service/jobs/" + encodeURIComponent(job.id) + "/photos", {
+          fileName: file.name.replace(/\.[^.]+$/, ".jpg"), dataUrl: dataUrl, caption: form.get("caption").trim()
+        });
+        if (state.view === "service") await loadService(state.serviceSearch);
+        showToast("Vehicle photo uploaded.");
+      });
+    } catch (error) {
+      console.error("Could not load job photos.", error);
+      showToast("Could not load job photos: " + error.message);
+    }
+  }
+
+  async function purchasingRequest(path, body) {
+    const token = localStorage.getItem("torquedesk-token");
+    const options = { headers: { "Authorization": "Bearer " + token } };
+    if (body !== undefined) {
+      options.method = "POST";
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
+    const response = await fetch(path, options);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Purchasing request failed.");
+    return result;
+  }
+
+  async function loadPurchasing() {
+    if (location.protocol === "file:" || !state.currentUser || !["owner", "storekeeper"].includes(state.currentUser.role)) return;
+    state.purchasingLoading = true;
+    try {
+      state.purchasing = await purchasingRequest("/api/purchasing");
+    } catch (error) {
+      console.error("Could not load purchasing records.", error);
+      showToast("Could not load purchasing records: " + error.message);
+    } finally {
+      state.purchasingLoading = false;
+      if (state.view === "purchasing") render();
+    }
+  }
+
+  function supplierSelect(name, label) {
+    const suppliers = state.purchasing ? state.purchasing.suppliers : [];
+    return '<div class="form-field"><label for="field-' + name + '">' + label + '</label><select id="field-' + name + '" name="' + name + '" required><option value="">Choose supplier</option>' +
+      suppliers.map(function (supplier) { return '<option value="' + escapeHtml(supplier.id) + '">' + escapeHtml(supplier.name) + '</option>'; }).join("") +
+      '</select></div>';
+  }
+
+  function purchaseOrderLineHtml() {
+    const firstProduct = state.data.products[0];
+    const defaultCost = firstProduct ? Number(firstProduct.cost) || Number(firstProduct.price) || 0 : 0;
+    return '<div class="purchase-line"><select name="productId" required aria-label="Part">' +
+      state.data.products.map(function (product) { return '<option value="' + escapeHtml(product.id) + '">' + escapeHtml(product.name + " · " + product.sku) + '</option>'; }).join("") +
+      '</select><input name="quantity" type="number" min="1" step="1" value="1" required aria-label="Quantity">' +
+      '<input name="unitCost" type="number" min="0" step="1" value="' + defaultCost + '" required aria-label="Unit cost in LKR">' +
+      '<button class="row-action" type="button" data-action="remove-purchase-order-line" aria-label="Remove part">×</button></div>';
+  }
+
+  function receivedLineHtml(item, fieldName, maxQuantity) {
+    return '<div class="purchase-line"><label class="purchase-item-label">' + escapeHtml(item.productName) + ' · ' + item.returnableQuantity + ' returnable / ' + Math.max(0, item.quantity - item.receivedQuantity) + ' outstanding</label>' +
+      '<input name="' + fieldName + '" type="hidden" value="' + escapeHtml(item.id) + '">' +
+      '<input name="quantity" type="number" min="1" max="' + maxQuantity + '" step="1" placeholder="Qty" aria-label="Quantity">' +
+      '</div>';
+  }
+
+  function addSupplierModal() {
+    openModal("Add supplier", "Save supplier details and any existing opening balance in LKR.", [
+      field("name", "Supplier name", { full: true }),
+      field("contactName", "Contact name", { required: false }),
+      field("phone", "Phone", { required: false, type: "tel" }),
+      field("email", "Email", { required: false, type: "email" }),
+      field("openingBalance", "Opening balance payable (LKR)", { type: "number", min: 0, step: 1, value: 0 }),
+      field("address", "Address", { required: false, textarea: true, full: true })
+    ].join(""), "Save supplier", async function (form) {
+      await purchasingRequest("/api/suppliers", {
+        name: form.get("name").trim(), contactName: form.get("contactName").trim(),
+        phone: form.get("phone").trim(), email: form.get("email").trim(),
+        address: form.get("address").trim(), openingBalance: Number(form.get("openingBalance"))
+      });
+      await loadPurchasing();
+      showToast("Supplier saved.");
+    });
+  }
+
+  function createPurchaseOrderModal() {
+    if (!state.purchasing || !state.purchasing.suppliers.length || !state.data.products.length) {
+      showToast("Add a supplier and inventory parts before creating a purchase order.");
+      return;
+    }
+    openModal("New purchase order", "Add the parts and supplier costs. Receiving updates stock and sets cost and selling price to the entered unit cost.", [
+      supplierSelect("supplierId", "Supplier"),
+      field("expectedAt", "Expected delivery", { type: "date", required: false }),
+      field("notes", "Notes", { textarea: true, required: false, full: true }),
+      '<div class="form-field full"><label>Order lines · part, quantity, unit cost (LKR)</label><div id="purchase-order-lines">' + purchaseOrderLineHtml() + '</div><button class="text-link" type="button" data-action="add-purchase-order-line">＋ Add another part</button></div>'
+    ].join(""), "Create order", async function (form) {
+      const productIds = form.getAll("productId");
+      const quantities = form.getAll("quantity");
+      const unitCosts = form.getAll("unitCost");
+      const items = productIds.map(function (productId, index) {
+        return { productId: productId, quantity: Number(quantities[index]), unitCost: Number(unitCosts[index]) };
+      });
+      const expectedDate = form.get("expectedAt");
+      const expectedAt = expectedDate ? Date.parse(expectedDate + "T12:00:00") : null;
+      await purchasingRequest("/api/purchase-orders", {
+        supplierId: form.get("supplierId"), expectedAt: expectedAt,
+        notes: form.get("notes").trim(), items: items
+      });
+      await loadPurchasing();
+      showToast("Purchase order created.");
+    });
+  }
+
+  function receivePurchaseOrderModal(order) {
+    const openItems = order.items.filter(function (item) { return item.quantity > item.receivedQuantity; });
+    if (!openItems.length) return;
+    openModal("Receive goods", "Enter quantities actually received. Stock and selling price will update after saving.", [
+      field("reference", "Supplier delivery / invoice reference", { required: false, full: true }),
+      field("note", "Note", { required: false, textarea: true, full: true }),
+      '<div class="form-field full"><label>Received items · leave quantity blank for items not delivered</label><div id="receipt-lines">' +
+        openItems.map(function (item) { return receivedLineHtml(item, "purchaseItemId", item.quantity - item.receivedQuantity); }).join("") + '</div></div>'
+    ].join(""), "Receive stock", async function (form) {
+      const itemIds = form.getAll("purchaseItemId");
+      const quantities = form.getAll("quantity");
+      const items = itemIds.map(function (purchaseItemId, index) {
+        return { purchaseItemId: purchaseItemId, quantity: Number(quantities[index]) };
+      }).filter(function (item) { return Number.isInteger(item.quantity) && item.quantity > 0; });
+      if (!items.length) {
+        showToast("Enter a quantity for at least one delivered part.");
+        return false;
+      }
+      await purchasingRequest("/api/purchase-orders/" + encodeURIComponent(order.id) + "/receive", {
+        reference: form.get("reference").trim(), note: form.get("note").trim(), items: items
+      });
+      await loadPurchasing();
+      showToast("Goods received and stock updated.");
+    });
+  }
+
+  function paySupplierModal(supplier) {
+    const orders = (state.purchasing ? state.purchasing.orders : []).filter(function (order) { return order.supplierId === supplier.id; });
+    const orderOptions = orders.map(function (order) {
+      return '<option value="' + escapeHtml(order.id) + '">' + escapeHtml(order.id.slice(0, 8).toUpperCase() + " · " + money(order.receivedTotal)) + '</option>';
+    }).join("");
+    openModal("Record supplier payment", supplier.name + " · current balance " + money(supplier.balance), [
+      field("amount", "Payment amount (LKR)", { type: "number", min: 1, step: 1 }),
+      field("method", "Payment method", { options: ["Cash", "Bank transfer", "Cheque", "Card", "Other"] }),
+      '<div class="form-field"><label>Apply to purchase order (optional)</label><select name="purchaseOrderId"><option value="">Supplier account / advance</option>' + orderOptions + '</select></div>',
+      field("reference", "Reference", { required: false }),
+      field("note", "Note", { required: false, textarea: true, full: true })
+    ].join(""), "Save payment", async function (form) {
+      await purchasingRequest("/api/supplier-payments", {
+        supplierId: supplier.id, amount: Number(form.get("amount")), method: form.get("method"),
+        purchaseOrderId: form.get("purchaseOrderId") || null,
+        reference: form.get("reference").trim(), note: form.get("note").trim()
+      });
+      await loadPurchasing();
+      showToast("Supplier payment recorded.");
+    });
+  }
+
+  function returnPurchaseOrderModal(order) {
+    const returnableItems = order.items.filter(function (item) { return item.returnableQuantity > 0; });
+    if (!returnableItems.length) return;
+    openModal("Return goods to supplier", "Only quantities received and still in stock can be returned. The value becomes a supplier credit.", [
+      field("reason", "Return reason", { full: true }),
+      field("reference", "Supplier return reference", { required: false, full: true }),
+      '<div class="form-field full"><label>Return quantities · leave blank for items not returned</label><div id="return-lines">' +
+        returnableItems.map(function (item) { return receivedLineHtml(item, "purchaseItemId", item.returnableQuantity); }).join("") + '</div></div>'
+    ].join(""), "Record return", async function (form) {
+      const itemIds = form.getAll("purchaseItemId");
+      const quantities = form.getAll("quantity");
+      const items = itemIds.map(function (purchaseItemId, index) {
+        return { purchaseItemId: purchaseItemId, quantity: Number(quantities[index]) };
+      }).filter(function (item) { return Number.isInteger(item.quantity) && item.quantity > 0; });
+      if (!items.length) {
+        showToast("Enter a quantity for at least one returned part.");
+        return false;
+      }
+      await purchasingRequest("/api/supplier-returns", {
+        purchaseOrderId: order.id, reason: form.get("reason").trim(),
+        reference: form.get("reference").trim(), items: items
+      });
+      await loadPurchasing();
+      showToast("Supplier return recorded and stock reduced.");
+    });
+  }
+
+  async function loadUsers() {
+    if (location.protocol === "file:") {
+      showToast("Staff management is available when connected to the server.");
+      return;
+    }
+    try {
+      const response = await fetch("/api/users", {
+        headers: { "Authorization": "Bearer " + localStorage.getItem("torquedesk-token") }
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Could not load staff accounts.");
+      state.users = result.users;
+      render();
+    } catch (error) {
+      console.error("Could not load staff accounts.", error);
+      showToast(error.message);
+    }
+  }
+
+  function addUserModal() {
+    openModal("Add staff account", "Give each staff member their own sign-in and role.", [
+      field("displayName", "Staff member name"),
+      field("username", "Username"),
+      field("role", "Role", { options: ["cashier", "storekeeper", "supervisor", "mechanic"] }),
+      field("password", "Temporary password", { type: "password", minLength: 12, help: "At least 12 characters. Share it securely." })
+    ].join(""), "Create account", async function (form) {
+      const token = localStorage.getItem("torquedesk-token");
+      try {
+        const response = await fetch("/api/users", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+          body: JSON.stringify(Object.fromEntries(form.entries()))
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          showToast(result.error || "Could not create staff account.");
+          return false;
+        }
+        state.users.unshift({ ...result, active: 1 });
+        render();
+        showToast("Staff account created.");
+      } catch (error) {
+        console.error("Could not create staff account.", error);
+        showToast("Could not reach the server. " + error.message);
+        return false;
+      }
+    });
+  }
+
+  function cartTaxTotals() {
+    const lines = state.cart.map(function (line) {
+      const product = state.data.products.find(function (item) { return item.id === line.id; });
+      return {
+        amount: line.price * line.quantity,
+        taxPercent: Number(product && product.taxPercent) || 0
+      };
+    });
+    return calculateTaxLines(lines, state.taxSettings.mode);
+  }
+
+  function serviceTaxTotals(job, labourTotal) {
+    const lines = (job.issuedParts || []).map(function (item) {
+      return {
+        amount: item.quantity * item.unitPrice,
+        taxPercent: Number(item.taxPercent) || 0
+      };
+    });
+    if (labourTotal > 0) {
+      lines.push({ amount: labourTotal, taxPercent: Number(state.taxSettings.labourTaxPercent) || 0 });
+    }
+    return calculateTaxLines(lines, state.taxSettings.mode);
+  }
+
+  function cartQuantity() {
+    return state.cart.reduce(function (sum, line) { return sum + line.quantity; }, 0);
+  }
+
+  function render() {
+    const root = document.getElementById("view-root");
+    const views = { dashboard: dashboardView, inventory: inventoryView, pos: posView, billing: billingView, jobs: jobsView, service: serviceView, purchasing: purchasingView, reports: reportsView, users: usersView };
+    const roleViews = {
+      owner: ["dashboard", "inventory", "pos", "billing", "jobs", "service", "purchasing", "reports", "users"],
+      cashier: ["dashboard", "pos", "billing"],
+      storekeeper: ["dashboard", "inventory", "purchasing"],
+      supervisor: ["dashboard", "jobs", "service"],
+      mechanic: ["dashboard", "jobs"]
+    };
+    const localDemo = location.protocol === "file:";
+    const allowedViews = localDemo ? roleViews.owner : state.currentUser ? roleViews[state.currentUser.role] || ["dashboard"] : ["dashboard"];
+    if (allowedViews.indexOf(state.view) < 0) state.view = allowedViews[0];
+    root.innerHTML = views[state.view]();
+    document.getElementById("breadcrumb-current").textContent = { dashboard: "Overview", inventory: "Inventory", pos: "Point of sale", billing: "Billing & cash", jobs: "Service jobs", service: "Vehicles & claims", purchasing: "Purchasing", reports: "Reports", users: "Staff & access" }[state.view];
+    document.querySelectorAll(".nav-item").forEach(function (item) {
+      item.classList.toggle("active", item.dataset.view === state.view);
+      item.classList.toggle("is-hidden", allowedViews.indexOf(item.dataset.view) < 0);
+    });
+    document.getElementById("nav-stock-count").textContent = state.data.products.length;
+    document.getElementById("nav-job-count").textContent = state.data.jobs.filter(function (job) { return job.status !== "Completed"; }).length;
+    document.getElementById("today-label").textContent = new Date().toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+    updateSyncStatus();
+    const userLabel = document.getElementById("signed-in-user");
+    if (userLabel && state.currentUser) {
+      userLabel.textContent = state.currentUser.displayName;
+      document.getElementById("signed-in-role").textContent = state.currentUser.role;
+    }
+    document.getElementById("sign-out").classList.toggle("is-hidden", !state.currentUser);
+  }
+
+  function updateSyncStatus(error) {
+    const button = document.getElementById("sync-control");
+    if (!button) return;
+    button.classList.remove("sync-good", "sync-waiting", "sync-error");
+    if (error) {
+      button.textContent = "Sync needs attention";
+      button.classList.add("sync-error");
+      button.title = error;
+    } else if (location.protocol === "file:") {
+      button.textContent = "Device only";
+      button.classList.add("sync-waiting");
+      button.title = "Local demo mode; no server is connected.";
+    } else if (!navigator.onLine) {
+      button.textContent = state.data.outbox.length + " changes queued · Offline";
+      button.classList.add("sync-waiting");
+      button.title = "Changes are saved on this device and will sync when online.";
+    } else if (!localStorage.getItem("torquedesk-token")) {
+      button.textContent = "Sign in to sync";
+      button.classList.add("sync-waiting");
+      button.title = "Sign in to synchronize sales with the dealership server.";
+    } else if (state.data.outbox.length) {
+      button.textContent = state.data.outbox.length + " changes queued";
+      button.classList.add("sync-waiting");
+      button.title = "Tap to send queued sales to the server.";
+    } else {
+      button.textContent = "All synced";
+      button.classList.add("sync-good");
+      button.title = "No sales are waiting to sync.";
+    }
+  }
+
+  async function syncOutbox() {
+    if (!navigator.onLine || !state.data.outbox.length) {
+      updateSyncStatus();
+      return;
+    }
+    const token = localStorage.getItem("torquedesk-token");
+    if (!token || location.protocol === "file:") {
+      updateSyncStatus();
+      return;
+    }
+    const syncButton = document.getElementById("sync-control");
+    syncButton.textContent = "Syncing…";
+    syncButton.classList.remove("sync-good", "sync-error");
+    syncButton.classList.add("sync-waiting");
+    try {
+      const batch = state.data.outbox.slice(0, 100);
+      const response = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+        body: JSON.stringify({ events: batch })
+      });
+      const result = await response.json();
+      if (response.status === 401) {
+        localStorage.removeItem("torquedesk-token");
+        state.currentUser = null;
+        updateSyncStatus("Session expired. Sign in again to sync.");
+        return;
+      }
+      if (!response.ok) throw new Error(result.error || "Server rejected the sync request.");
+      const synced = new Set(result.synced || []);
+      const acceptedEvents = state.data.outbox.filter(function (event) { return synced.has(event.eventId); });
+      state.data.outbox = state.data.outbox.filter(function (event) { return !synced.has(event.eventId); });
+      if (synced.size && result.rejected && result.rejected.length) {
+        const rejectedIds = new Set(result.rejected.map(function (item) { return item.eventId; }));
+        const deferred = state.data.outbox.filter(function (event) { return rejectedIds.has(event.eventId); });
+        state.data.outbox = state.data.outbox.filter(function (event) { return !rejectedIds.has(event.eventId); }).concat(deferred);
+      }
+      const resolvedConflictIds = new Set(acceptedEvents.filter(function (event) {
+        return event.type === "stock.conflict.resolve";
+      }).map(function (event) { return Number(event.payload.conflictId); }));
+      state.data.conflicts = state.data.conflicts.filter(function (conflict) {
+        return !resolvedConflictIds.has(Number(conflict.id));
+      });
+      if (state.data.outbox.length === 0 && result.stocks) {
+        state.data.products.forEach(function (product) {
+          if (Object.prototype.hasOwnProperty.call(result.stocks, product.id)) product.stock = result.stocks[product.id];
+        });
+      }
+      if (Array.isArray(result.conflicts)) state.data.conflicts = (state.data.conflicts || []).concat(result.conflicts);
+      saveData();
+      render();
+      if (result.rejected && result.rejected.length) {
+        const first = result.rejected[0];
+        updateSyncStatus(first.error);
+        showToast("A sale needs attention: " + first.error);
+      } else if (synced.size) {
+        showToast(synced.size + " change" + (synced.size === 1 ? "" : "s") + " synced.");
+      }
+      if (synced.size && state.data.outbox.length) await syncOutbox();
+    } catch (error) {
+      console.error("Could not sync queued sales.", error);
+      updateSyncStatus(error.message);
+    }
+  }
+
+  async function signIn(form) {
+    try {
+      const response = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: form.get("username"), password: form.get("password") })
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        showToast(result.error || "Sign in failed.");
+        return false;
+      }
+      localStorage.setItem("torquedesk-token", result.token);
+      localStorage.setItem("torquedesk-user", JSON.stringify(result.user));
+      localStorage.setItem("torquedesk-expiry", String(result.expiresAt));
+      state.currentUser = result.user;
+      document.getElementById("modal-root").innerHTML = "";
+      document.querySelector(".demo-label").classList.add("is-hidden");
+      try {
+        const bootstrapResponse = await fetch("/api/bootstrap", {
+          headers: { "Authorization": "Bearer " + result.token }
+        });
+        const bootstrap = await bootstrapResponse.json();
+        if (!bootstrapResponse.ok) throw new Error(bootstrap.error || "Could not load server inventory.");
+        mergeServerSnapshot(bootstrap);
+      } catch (error) {
+        console.error("Could not load server inventory.", error);
+        showToast("Signed in, but server inventory could not load: " + error.message);
+      }
+      saveData();
+      render();
+      await syncOutbox();
+      showToast("Signed in as " + result.user.displayName + ".");
+      return false;
+    } catch (error) {
+      console.error("Sign-in request failed.", error);
+      showToast("Could not reach the server. Your queued sales remain on this device.");
+      return false;
+    }
+  }
+
+  function showSignIn() {
+    if (location.protocol === "file:" || localStorage.getItem("torquedesk-token")) return;
+    openModal("Sign in", "Use your dealership account to sync sales across devices.", [
+      field("username", "Username", { value: "owner" }),
+      field("password", "Password", { type: "password" })
+    ].join(""), "Sign in", signIn);
+  }
+
+  async function signOut() {
+    stopBarcodeScanner();
+    const token = localStorage.getItem("torquedesk-token");
+    if (token && navigator.onLine) {
+      try {
+        await fetch("/api/session", { method: "DELETE", headers: { "Authorization": "Bearer " + token } });
+      } catch (error) {
+        console.error("Could not revoke server session.", error);
+      }
+    }
+    localStorage.removeItem("torquedesk-token");
+    localStorage.removeItem("torquedesk-user");
+    localStorage.removeItem("torquedesk-expiry");
+    state.currentUser = null;
+    state.users = [];
+    state.purchasing = null;
+    state.billing = null;
+    state.service = null;
+    state.reports = null;
+    state.cart = [];
+    delete state.pendingCustomer;
+    state.data.products = structuredCloneSafe(initialData.products);
+    state.data.sales = structuredCloneSafe(initialData.sales);
+    state.data.jobs = structuredCloneSafe(initialData.jobs);
+    state.data.conflicts = [];
+    state.view = "dashboard";
+    saveData();
+    document.querySelector(".demo-label").classList.remove("is-hidden");
+    showSignIn();
+    render();
+    updateSyncStatus();
+  }
+
+  async function restoreSession() {
+    if (location.protocol === "file:") {
+      updateSyncStatus();
+      return;
+    }
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/service-worker.js").catch(function (error) {
+        console.error("Offline app cache could not be registered.", error);
+      });
+    }
+    const token = localStorage.getItem("torquedesk-token");
+    if (!token) {
+      showSignIn();
+      updateSyncStatus();
+      return;
+    }
+    try {
+      state.currentUser = JSON.parse(localStorage.getItem("torquedesk-user") || "null");
+    } catch (error) {
+      console.error("Could not read the cached user profile.", error);
+    }
+    if (state.currentUser) render();
+    document.querySelector(".demo-label").classList.add("is-hidden");
+    try {
+      const response = await fetch("/api/bootstrap", { headers: { "Authorization": "Bearer " + token } });
+      const result = await response.json();
+      if (response.status === 401) {
+        localStorage.removeItem("torquedesk-token");
+        localStorage.removeItem("torquedesk-user");
+        localStorage.removeItem("torquedesk-expiry");
+        state.currentUser = null;
+        showSignIn();
+        render();
+        return;
+      }
+      if (!response.ok) throw new Error(result.error || "Server could not restore this session.");
+      state.currentUser = result.user;
+      localStorage.setItem("torquedesk-user", JSON.stringify(result.user));
+      mergeServerSnapshot(result);
+      saveData();
+      render();
+      await syncOutbox();
+    } catch (error) {
+      console.error("Could not restore the signed-in session.", error);
+      updateSyncStatus(navigator.onLine ? error.message : "");
+    }
+  }
+
+  function showToast(message) {
+    const toast = document.getElementById("toast");
+    toast.textContent = message;
+    toast.classList.add("show");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(function () { toast.classList.remove("show"); }, 2600);
+  }
+
+  function openModal(title, description, fields, submitLabel, onSubmit) {
+    stopBarcodeScanner();
+    const root = document.getElementById("modal-root");
+    root.innerHTML = '<div class="modal-backdrop" data-action="close-modal"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-heading"><div><h2 id="modal-title">' + title + '</h2><p>' + description + '</p></div><button class="close-modal" data-action="close-modal" aria-label="Close dialog">×</button></div><form id="modal-form"><div class="form-grid">' + fields + '</div><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">' + submitLabel + '</button></div></form></section></div>';
+    const modal = root.querySelector(".modal");
+    modal.addEventListener("click", function (event) {
+      const actionTarget = event.target.closest("[data-action]");
+      if (actionTarget && modal.contains(actionTarget)) {
+        handleAction(actionTarget.dataset.action, actionTarget);
+      }
+      event.stopPropagation();
+    });
+    root.querySelector("#modal-form").addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const formData = new FormData(event.currentTarget);
+      try {
+        if (await onSubmit(formData) !== false) root.innerHTML = "";
+      } catch (error) {
+        console.error("Form submission failed.", error);
+        showToast("Could not save this form. " + error.message);
+      }
+    });
+    const firstInput = root.querySelector("input, select, textarea");
+    if (firstInput) firstInput.focus();
+  }
+
+  function field(name, label, options) {
+    options = options || {};
+    const required = options.required === false ? "" : " required";
+    const full = options.full ? " full" : "";
+    const value = options.value == null ? "" : ' value="' + escapeHtml(options.value) + '"';
+    const placeholder = options.placeholder ? ' placeholder="' + escapeHtml(options.placeholder) + '"' : "";
+    const maxLength = options.maxLength ? ' maxlength="' + options.maxLength + '"' : "";
+    let control = '<input name="' + name + '" id="field-' + name + '"' + value + placeholder + required + (options.min != null ? ' min="' + options.min + '"' : "") + (options.max != null ? ' max="' + options.max + '"' : "") + (options.minLength ? ' minlength="' + options.minLength + '"' : "") + maxLength + (options.step ? ' step="' + options.step + '"' : "") + ' type="' + (options.type || "text") + '">';
+    if (options.options) {
+      control = '<select name="' + name + '" id="field-' + name + '"' + required + '>' + options.options.map(function (option) {
+        return '<option' + (option === options.value ? " selected" : "") + '>' + escapeHtml(option) + '</option>';
+      }).join("") + '</select>';
+    }
+    if (options.textarea) control = '<textarea name="' + name + '" id="field-' + name + '"' + placeholder + required + maxLength + '></textarea>';
+    return '<div class="form-field' + full + '"><label for="field-' + name + '">' + label + '</label>' + control + (options.help ? '<small class="form-help">' + options.help + '</small>' : "") + '</div>';
+  }
+
+  function addProductModal(initialValues) {
+    const values = initialValues || {};
+    openModal("Add a part", "Add a product to your parts inventory.", [
+      field("name", "Part name", { value: values.name || "", placeholder: "e.g. Front brake pad set" }),
+      field("sku", "SKU / part number", { required: false, value: values.sku || "", help: "Leave blank to use the barcode as the SKU." }),
+      field("barcode", "Barcode or QR value", { required: false, max: 256, value: values.barcode || "", placeholder: "Optional" }),
+      '<div class="form-field full"><button class="button button-secondary" type="button" data-action="scan-barcode-for-new-product">Scan barcode with camera</button><small class="form-help">Scanning fills the barcode and uses it as the SKU if you have not entered one.</small></div>',
+      field("category", "Category", { options: ["TVS Genuine", "Aftermarket", "Consumables", "Other"], value: values.category || "TVS Genuine" }),
+      field("rack", "Rack / bin", { value: values.rack || "", placeholder: "e.g. A-01" }),
+      field("stock", "Opening stock", { type: "number", min: 0, value: values.stock == null ? 0 : values.stock }),
+      field("minStock", "Low-stock threshold", { type: "number", min: 0, max: 2000000, value: values.minStock == null ? 5 : values.minStock }),
+      field("cost", "Purchase cost (LKR)", { type: "number", min: 0, value: values.cost == null ? 0 : values.cost }),
+      field("price", "Selling price (LKR)", { type: "number", min: 0, max: 100000000, step: 1, value: values.price == null ? 0 : values.price })
+    ].join(""), "Save part", function (form) {
+      const values = Object.fromEntries(form.entries());
+      const barcode = values.barcode.trim();
+      const sku = values.sku.trim() || barcode;
+      if (!sku) {
+        showToast("Enter a SKU or barcode.");
+        return false;
+      }
+      if (state.data.products.some(function (product) { return product.sku.toLowerCase() === sku.toLowerCase(); })) {
+        showToast("A part with this SKU already exists.");
+        return false;
+      }
+      if (barcode && state.data.products.some(function (product) {
+        return String(product.barcode || "").trim().toLowerCase() === barcode.toLowerCase();
+      })) {
+        showToast("A part with this barcode already exists.");
+        return false;
+      }
+      state.data.products.unshift({
+        id: "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        name: values.name.trim(),
+        sku: sku,
+        barcode: barcode,
+        category: values.category,
+        rack: values.rack.trim(),
+        stock: Number(values.stock),
+        minStock: Number(values.minStock),
+        cost: Number(values.cost),
+        price: Number(values.price),
+        taxCode: "",
+        taxPercent: 0
+      });
+      state.data.outbox.push(createSyncEvent("product.create", state.data.products[0]));
+      saveData();
+      render();
+      showToast("Part added to inventory.");
+      syncOutbox();
+    });
+  }
+
+  function editPriceModal(product) {
+    openModal("Set price & stock alert", product.name + " · purchase cost " + money(product.cost || 0), [
+      field("price", "Selling price (LKR)", { type: "number", min: 0, max: 100000000, step: 1, value: product.price || 0, help: "Use the dealership's approved retail price. Enter 0 to disable POS sales." }),
+      field("minStock", "Low-stock threshold", { type: "number", min: 0, max: 2000000, step: 1, value: product.minStock || 0, help: "Alert when stock reaches this quantity. Choose 1 or more to enable the alert." })
+    ].join(""), "Save settings", function (form) {
+      const price = Number(form.get("price"));
+      const minStock = Number(form.get("minStock"));
+      if (!Number.isSafeInteger(price) || price < 0 ||
+          !Number.isSafeInteger(minStock) || minStock < 0 || minStock > 2000000) {
+        showToast("Enter a valid whole-number selling price and minimum stock.");
+        return false;
+      }
+      product.price = price;
+      product.minStock = minStock;
+      state.data.outbox.push(createSyncEvent("product.price.update", { id: product.id, price: price, minStock: minStock }));
+      saveData();
+      render();
+      showToast("Price and stock alert settings saved.");
+      syncOutbox();
+    });
+  }
+
+  function taxSettingsModal() {
+    if (state.data.outbox.length) {
+      showToast("Sync pending offline changes before changing tax settings.");
+      return;
+    }
+    const settings = state.taxSettings;
+    openModal("Tax setup", "Imported rates are reference values only. Confirm the rules and rates with the dealership's tax adviser first. Before enabling or changing tax, sync every device and clear all offline sales.", [
+      '<div class="form-field full"><label for="field-tax-mode">Tax calculation</label><select name="mode" id="field-tax-mode"><option value="disabled"' + (settings.mode === "disabled" ? " selected" : "") + '>Disabled · no tax added</option><option value="inclusive"' + (settings.mode === "inclusive" ? " selected" : "") + '>Inclusive · item prices already include tax</option><option value="exclusive"' + (settings.mode === "exclusive" ? " selected" : "") + '>Exclusive · add tax to item prices</option></select><small class="form-help">Changing this affects new POS and service invoices only. Previously issued bills keep their saved tax totals.</small></div>',
+      field("labourTaxPercent", "Service labour tax rate (%)", { type: "number", min: 0, max: 100, step: 1, value: settings.labourTaxPercent, help: "Leave at 0 until the applicable labour rate is confirmed." })
+    ].join(""), "Save tax setup", async function (form) {
+      const labourTaxPercent = Number(form.get("labourTaxPercent"));
+      if (!Number.isSafeInteger(labourTaxPercent) || labourTaxPercent < 0 || labourTaxPercent > 100) {
+        showToast("Enter a whole-number labour tax rate from 0 to 100.");
+        return false;
+      }
+      await billingRequest("/api/tax-settings", {
+        mode: form.get("mode"),
+        labourTaxPercent
+      });
+      await refreshServerSnapshot();
+      render();
+      showToast("Tax setup saved. Check the rates and mode before processing taxable bills.");
+    });
+  }
+
+  function editProductTaxModal(product) {
+    if (state.data.outbox.length) {
+      showToast("Sync pending offline changes before changing a part's tax rate.");
+      return;
+    }
+    openModal("Set part tax rate", product.name + " · imported rates must be verified before use.", [
+      field("taxCode", "Tax code (optional)", { value: product.taxCode || "", required: false, max: 30 }),
+      field("taxPercent", "Tax rate (%)", { type: "number", min: 0, max: 100, step: 1, value: product.taxPercent || 0, help: "Set to 0 if this part is not taxable under the confirmed rules." })
+    ].join(""), "Save tax rate", async function (form) {
+      const taxPercent = Number(form.get("taxPercent"));
+      if (!Number.isSafeInteger(taxPercent) || taxPercent < 0 || taxPercent > 100) {
+        showToast("Enter a whole-number tax rate from 0 to 100.");
+        return false;
+      }
+      await billingRequest("/api/products/" + encodeURIComponent(product.id) + "/tax", {
+        taxCode: form.get("taxCode").trim(),
+        taxPercent
+      });
+      await refreshServerSnapshot();
+      render();
+      showToast("Part tax rate saved.");
+    });
+  }
+
+  function findProductByCode(code) {
+    const value = String(code || "").trim().toLowerCase();
+    if (!value) return null;
+    return state.data.products.find(function (product) {
+      return String(product.barcode || "").trim().toLowerCase() === value;
+    }) || state.data.products.find(function (product) {
+      return String(product.sku || "").trim().toLowerCase() === value;
+    }) || null;
+  }
+
+  function editBarcodeModal(product, scannedValue) {
+    const barcode = scannedValue == null ? product.barcode : scannedValue;
+    openModal("Set barcode or QR value", product.name + " · scanned codes must match this part’s barcode or SKU.", [
+      field("barcode", "Barcode or QR value", { value: barcode || "", required: false, max: 256, help: "Scan now or enter the exact value printed or encoded on the part." }),
+      '<div class="form-field full"><button class="button button-secondary" type="button" data-action="scan-barcode-for-product" data-id="' + escapeHtml(product.id) + '">Scan with camera</button></div>'
+    ].join(""), "Save code", function (form) {
+      const barcodeValue = String(form.get("barcode") || "").trim();
+      if (barcodeValue.length > 256) {
+        showToast("Barcode or QR value must be 256 characters or fewer.");
+        return false;
+      }
+      const duplicate = barcodeValue && state.data.products.find(function (item) {
+        return item.id !== product.id && String(item.barcode || "").trim().toLowerCase() === barcodeValue.toLowerCase();
+      });
+      if (duplicate) {
+        showToast("That barcode or QR value is already assigned to another part.");
+        return false;
+      }
+      product.barcode = barcodeValue;
+      state.data.outbox.push(createSyncEvent("product.barcode.update", { id: product.id, barcode: barcodeValue }));
+      saveData();
+      render();
+      showToast(barcodeValue ? "Barcode or QR value saved." : "Barcode cleared.");
+      syncOutbox();
+    });
+  }
+
+  function stopBarcodeScanner() {
+    if (state.barcodeScanStop) state.barcodeScanStop();
+  }
+
+  function prepareBarcodeScanner(scannerApi) {
+    if (!state.barcodeScannerReady) {
+      state.barcodeScannerReady = scannerApi.prepareZXingModule({
+        overrides: {
+          locateFile: function (path, prefix) {
+            return path.endsWith(".wasm")
+              ? new URL("/zxing_reader.wasm", document.baseURI).href
+              : prefix + path;
+          }
+        },
+        fireImmediately: true
+      }).catch(function (error) {
+        state.barcodeScannerReady = null;
+        throw error;
+      });
+    }
+    return state.barcodeScannerReady;
+  }
+
+  async function startBarcodeScanner(onDetected, onCancel) {
+    const scannerApi = window.BarcodeDetectionAPI;
+    if (!scannerApi || typeof scannerApi.BarcodeDetector !== "function" ||
+        typeof scannerApi.prepareZXingModule !== "function") {
+      showToast("The barcode scanner could not load. Refresh the page and try again.");
+      return;
+    }
+    if (!window.isSecureContext || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+      showToast("Camera access requires HTTPS or localhost and browser camera permission.");
+      return;
+    }
+
+    stopBarcodeScanner();
+    const root = document.getElementById("modal-root");
+    root.innerHTML = '<div class="modal-backdrop" data-action="close-scanner"><section class="modal camera-modal" role="dialog" aria-modal="true" aria-labelledby="camera-scan-title"><div class="modal-heading"><div><h2 id="camera-scan-title">Scan barcode or QR code</h2><p>Use the rear camera and hold the code steady.</p></div><button class="close-modal" data-action="close-scanner" aria-label="Close scanner">×</button></div><div class="barcode-camera-frame"><video id="barcode-camera" autoplay muted playsinline></video><canvas id="barcode-overlay" aria-hidden="true"></canvas></div><div id="scanner-camera-controls" class="scanner-camera-controls"></div><p class="scanner-help" id="barcode-scan-status">Preparing barcode decoder…</p><p class="scanner-help">The decoded value must exactly match a part SKU or saved barcode.</p><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-scanner">Cancel</button></div></section></div>';
+    const modal = root.querySelector(".camera-modal");
+    modal.addEventListener("click", function (event) {
+      const closeButton = event.target.closest('[data-action="close-scanner"]');
+      if (closeButton && modal.contains(closeButton)) close();
+      event.stopPropagation();
+    });
+    const video = root.querySelector("#barcode-camera");
+    const canvas = root.querySelector("#barcode-overlay");
+    const context = canvas.getContext("2d");
+    const frame = video.parentElement;
+    const status = root.querySelector("#barcode-scan-status");
+    const cameraControls = root.querySelector("#scanner-camera-controls");
+    let detector;
+    let stream;
+    let scanTimer = 0;
+    let focusTimer = 0;
+    let cameraFocusHint = "If the barcode looks blurry up close, move the phone back 10–20 cm and tap Refocus. Use zoom if available.";
+    let stopped = false;
+    function stop() {
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(scanTimer);
+      clearTimeout(focusTimer);
+      if (stream) stream.getTracks().forEach(function (track) { track.stop(); });
+      video.srcObject = null;
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      if (state.barcodeScanStop === stop) state.barcodeScanStop = null;
+    }
+    function close(restoreForm) {
+      stop();
+      if (modal.isConnected) root.innerHTML = "";
+      if (restoreForm !== false && onCancel) onCancel();
+    }
+    state.barcodeScanStop = stop;
+
+    async function configureCamera(track) {
+      const capabilities = typeof track.getCapabilities === "function" ? track.getCapabilities() : {};
+      const focusModes = Array.isArray(capabilities.focusMode) ? capabilities.focusMode : [];
+      const supportsContinuousFocus = focusModes.includes("continuous");
+      const supportsSingleShotFocus = focusModes.includes("single-shot");
+      const canApplyConstraints = typeof track.applyConstraints === "function";
+      const focusMode = supportsContinuousFocus ? "continuous" :
+        supportsSingleShotFocus ? "single-shot" : "continuous";
+      if (canApplyConstraints) {
+        try {
+          await track.applyConstraints({ advanced: [{ focusMode: focusMode }] });
+          cameraFocusHint = "Tap the preview or Refocus. If it stays blurry up close, move back 10–20 cm and zoom in.";
+        } catch (error) {
+          console.warn("Could not set camera autofocus mode.", error);
+        }
+      }
+
+      if (canApplyConstraints) {
+        const focusButton = document.createElement("button");
+        focusButton.type = "button";
+        focusButton.className = "button button-secondary";
+        focusButton.textContent = "Refocus";
+        async function requestFocus() {
+          const mode = supportsSingleShotFocus && !supportsContinuousFocus ? "single-shot" : "continuous";
+          try {
+            await track.applyConstraints({ advanced: [{ focusMode: mode }] });
+            status.textContent = "Refocus requested. If it stays blurry up close, move back 10–20 cm and zoom in if available.";
+            if (mode === "single-shot" && supportsContinuousFocus) {
+              clearTimeout(focusTimer);
+              focusTimer = setTimeout(function () {
+                if (!stopped) {
+                  track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(function (error) {
+                    console.warn("Could not restore continuous camera focus.", error);
+                  });
+                }
+              }, 700);
+            }
+          } catch (error) {
+            console.error("Could not refocus the camera.", error);
+            showToast("Could not refocus the camera: " + error.message);
+          }
+        }
+        focusButton.addEventListener("click", requestFocus);
+        frame.addEventListener("click", requestFocus);
+        cameraControls.appendChild(focusButton);
+      }
+
+      const zoom = capabilities.zoom;
+      if (zoom && Number.isFinite(zoom.min) && Number.isFinite(zoom.max) &&
+          zoom.max > zoom.min && canApplyConstraints) {
+        const zoomControl = document.createElement("label");
+        zoomControl.className = "scanner-zoom";
+        zoomControl.textContent = "Zoom";
+        const zoomInput = document.createElement("input");
+        zoomInput.type = "range";
+        zoomInput.min = String(zoom.min);
+        zoomInput.max = String(zoom.max);
+        zoomInput.step = String(zoom.step || 0.1);
+        const settings = typeof track.getSettings === "function" ? track.getSettings() : {};
+        zoomInput.value = String(Number.isFinite(settings.zoom) ? settings.zoom : zoom.min);
+        zoomInput.setAttribute("aria-label", "Camera zoom");
+        zoomInput.addEventListener("change", async function () {
+          try {
+            await track.applyConstraints({ advanced: [{ zoom: Number(zoomInput.value) }] });
+          } catch (error) {
+            console.error("Could not adjust camera zoom.", error);
+            showToast("Could not adjust camera zoom: " + error.message);
+          }
+        });
+        zoomControl.appendChild(zoomInput);
+        cameraControls.appendChild(zoomControl);
+      }
+    }
+
+    function drawDetections(detections) {
+      const bounds = frame.getBoundingClientRect();
+      const ratio = window.devicePixelRatio || 1;
+      const width = bounds.width;
+      const height = bounds.height;
+      const pixelWidth = Math.round(width * ratio);
+      const pixelHeight = Math.round(height * ratio);
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+      }
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      context.clearRect(0, 0, width, height);
+      if (!video.videoWidth || !video.videoHeight) return;
+      const scale = Math.max(width / video.videoWidth, height / video.videoHeight);
+      const offsetX = (width - video.videoWidth * scale) / 2;
+      const offsetY = (height - video.videoHeight * scale) / 2;
+      context.strokeStyle = "#40d9a1";
+      context.lineWidth = 3;
+      detections.forEach(function (detection) {
+        const points = detection.cornerPoints && detection.cornerPoints.length
+          ? detection.cornerPoints
+          : detection.boundingBox
+            ? [
+              { x: detection.boundingBox.x, y: detection.boundingBox.y },
+              { x: detection.boundingBox.x + detection.boundingBox.width, y: detection.boundingBox.y },
+              { x: detection.boundingBox.x + detection.boundingBox.width, y: detection.boundingBox.y + detection.boundingBox.height },
+              { x: detection.boundingBox.x, y: detection.boundingBox.y + detection.boundingBox.height }
+            ]
+            : [];
+        if (!points.length) return;
+        context.beginPath();
+        points.forEach(function (point, index) {
+          const x = point.x * scale + offsetX;
+          const y = point.y * scale + offsetY;
+          if (index === 0) context.moveTo(x, y);
+          else context.lineTo(x, y);
+        });
+        context.closePath();
+        context.stroke();
+      });
+    }
+
+    async function scanFrame() {
+      if (stopped) return;
+      try {
+        const detections = video.readyState >= 2 && video.videoWidth
+          ? await detector.detect(video)
+          : [];
+        if (stopped) return;
+        drawDetections(detections);
+        const result = detections.find(function (item) {
+          return typeof item.rawValue === "string" && item.rawValue.trim();
+        });
+        if (result) {
+          const value = result.rawValue.trim();
+          const format = String(result.format || "barcode").replace(/_/g, " ").toUpperCase();
+          status.textContent = "Detected " + format + ".";
+          scanTimer = setTimeout(function () {
+            if (stopped) return;
+            close(false);
+            onDetected(value, result.format);
+          }, 180);
+          return;
+        }
+      } catch (error) {
+        if (stopped) return;
+        close();
+        console.error("Could not decode a barcode or QR code.", error);
+        showToast("Could not read the code: " + error.message);
+        return;
+      }
+      scanTimer = setTimeout(scanFrame, 120);
+    }
+
+    try {
+      await prepareBarcodeScanner(scannerApi);
+      if (stopped) return;
+      detector = new scannerApi.BarcodeDetector({
+        formats: ["qr_code", "ean_13", "ean_8", "upc_a", "upc_e", "code_128", "code_39", "code_93", "itf", "codabar"]
+      });
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 }
+        }
+      });
+      if (stopped) {
+        stream.getTracks().forEach(function (track) { track.stop(); });
+        return;
+      }
+      const track = stream.getVideoTracks()[0];
+      if (!track) throw new Error("The selected camera did not provide a video track.");
+      await configureCamera(track);
+      if (stopped) return;
+      video.srcObject = stream;
+      await video.play();
+      if (stopped) return;
+      status.textContent = "Center the code in the camera frame. " + cameraFocusHint;
+      scanFrame();
+    } catch (error) {
+      if (stopped) return;
+      close();
+      console.error("Could not start the barcode scanner.", error);
+      showToast("Could not start the scanner: " + error.message);
+    }
+  }
+
+  function addScannedPart(code) {
+    const product = findProductByCode(code);
+    if (!product) {
+      state.posSearch = code;
+      render();
+      showToast("No part matches that code. Assign it to a part from Inventory.");
+      return;
+    }
+    state.posSearch = "";
+    addToCart(product);
+  }
+
+  function adjustStockModal(product) {
+    openModal("Adjust stock", product.name + " · current quantity: " + product.stock, [
+      field("change", "Quantity change", { type: "number", step: 1, placeholder: "Use a minus sign to remove stock" }),
+      field("reason", "Reason", { options: ["Stock count correction", "Damaged / expired", "Supplier delivery", "Other"] }),
+      field("note", "Note", { required: false, full: true, placeholder: "Optional details" })
+    ].join(""), "Save adjustment", function (form) {
+      const amount = Number(form.get("change"));
+      if (!Number.isInteger(amount) || product.stock + amount < 0) {
+        showToast("Enter a whole quantity that does not reduce stock below zero.");
+        return false;
+      }
+      product.stock += amount;
+      state.data.outbox.push(createSyncEvent("stock.adjust", {
+        productId: product.id,
+        change: amount,
+        reason: form.get("reason"),
+        note: form.get("note")
+      }));
+      saveData();
+      render();
+      showToast("Stock adjusted. Reason: " + form.get("reason") + ".");
+      syncOutbox();
+    });
+  }
+
+  function serviceMenuFields() {
+    const items = state.data.serviceItems || [];
+    const rows = items.map(function (item) {
+      const priceIsSet = item.unitPrice != null;
+      return '<label class="service-menu-row"><input type="checkbox" name="serviceItem" value="' + escapeHtml(item.id) + '" data-service-item-id="' + escapeHtml(item.id) + '"' + (priceIsSet ? "" : " disabled") + '><span><strong>' + escapeHtml(item.name) + '</strong><small>' + (priceIsSet ? money(item.unitPrice) + " each" : "Set a price in Service concerns & prices before selecting") + '</small></span><input type="number" name="quantity-' + escapeHtml(item.id) + '" data-quantity-for="' + escapeHtml(item.id) + '" min="1" max="10000" step="1" value="1" aria-label="Quantity for ' + escapeHtml(item.name) + '" disabled></label>';
+    }).join("");
+    return '<div class="form-field full"><span class="form-label">Common concerns / estimate items</span><div class="service-menu-list">' +
+      (rows || '<div class="empty-state">No service items are available. Add them from Service concerns &amp; prices.</div>') +
+      '</div><small class="form-help">Only selected, priced items are included in the estimate. Add unpriced symptoms in the notes or set a price in the service menu.</small></div>' +
+      '<div class="form-field full job-estimate-preview"><div class="job-estimate-heading"><strong>Estimated bill</strong><strong id="job-estimate-total">' + money(0) + '</strong></div><div id="job-estimate-lines" class="job-estimate-lines">Select priced items to build the estimate.</div></div>';
+  }
+
+  function updateJobEstimatePreview(form) {
+    const lines = [];
+    let total = 0;
+    form.querySelectorAll('input[name="serviceItem"]:checked').forEach(function (checkbox) {
+      const item = (state.data.serviceItems || []).find(function (entry) { return entry.id === checkbox.value; });
+      if (!item || item.unitPrice == null) return;
+      const quantityInput = Array.from(form.querySelectorAll("[data-quantity-for]")).find(function (input) {
+        return input.dataset.quantityFor === item.id;
+      });
+      const quantity = quantityInput ? Number(quantityInput.value) : 1;
+      if (!Number.isSafeInteger(quantity) || quantity < 1) return;
+      const lineTotal = item.unitPrice * quantity;
+      total += lineTotal;
+      lines.push('<div class="job-estimate-line"><span>' + escapeHtml(item.name) + ' × ' + quantity + '</span><strong>' + money(lineTotal) + '</strong></div>');
+    });
+    const totalElement = form.querySelector("#job-estimate-total");
+    const linesElement = form.querySelector("#job-estimate-lines");
+    if (totalElement) totalElement.textContent = money(total);
+    if (linesElement) linesElement.innerHTML = lines.length ? lines.join("") : "Select priced items to build the estimate.";
+  }
+
+  function openServiceItemsModal() {
+    const items = state.data.serviceItems || [];
+    const itemFields = items.map(function (item) {
+      const price = item.unitPrice == null ? "" : String(item.unitPrice);
+      return '<div class="service-price-row"><label class="form-field"><span>Concern / service item</span><input name="name-' + escapeHtml(item.id) + '" value="' + escapeHtml(item.name) + '" maxlength="120" required></label><label class="form-field"><span>Price (LKR)</span><input name="price-' + escapeHtml(item.id) + '" type="number" min="0" max="100000000" step="1" value="' + price + '" placeholder="Not set"></label></div>';
+    }).join("");
+    openModal("Service concerns & prices", "Set the LKR price for each common item before using it in a job estimate. Blank prices cannot be selected.", [
+      '<div class="form-field full"><div class="service-price-list">' + (itemFields || '<div class="empty-state">No common service items yet.</div>') + '</div></div>',
+      '<div class="service-price-row full"><label class="form-field"><span>Add a concern / service item</span><input name="newName" maxlength="120" placeholder="e.g. Front brake pad replacement"></label><label class="form-field"><span>Price (LKR)</span><input name="newPrice" type="number" min="0" max="100000000" step="1" placeholder="Required for new items"></label></div>'
+    ].join(""), "Save service menu", async function (form) {
+      const updates = items.map(function (item) {
+        const priceValue = form.get("price-" + item.id);
+        return {
+          id: item.id,
+          name: String(form.get("name-" + item.id) || "").trim(),
+          unitPrice: priceValue === "" ? null : Number(priceValue)
+        };
+      });
+      const names = new Set();
+      for (const item of updates) {
+        const normalizedName = item.name.toLocaleLowerCase();
+        if (!item.name || item.name.length > 120 || names.has(normalizedName) ||
+            (item.unitPrice !== null && (!Number.isSafeInteger(item.unitPrice) || item.unitPrice < 0 || item.unitPrice > 100_000_000))) {
+          showToast("Enter unique service names and whole-number LKR prices.");
+          return false;
+        }
+        names.add(normalizedName);
+      }
+      const newName = String(form.get("newName") || "").trim();
+      const newPrice = form.get("newPrice");
+      if (newName && (!Number.isSafeInteger(Number(newPrice)) || newPrice === "" ||
+          Number(newPrice) < 0 || Number(newPrice) > 100_000_000 || names.has(newName.toLocaleLowerCase()))) {
+        showToast("A new service item needs a unique name and a whole-number LKR price.");
+        return false;
+      }
+      if (!newName && newPrice !== "") {
+        showToast("Enter a name for the new service item or clear its price.");
+        return false;
+      }
+      const body = { items: updates };
+      if (newName) body.newItem = { name: newName, unitPrice: Number(newPrice) };
+      const result = await serviceRequest("/api/service-items", body);
+      state.data.serviceItems = result.items;
+      saveData();
+      showToast("Service concerns and prices saved.");
+      openServiceItemsModal();
+      return false;
+    });
+  }
+
+  async function manageServiceItems() {
+    try {
+      const result = await serviceRequest("/api/service-items");
+      state.data.serviceItems = result.items;
+      saveData();
+      openServiceItemsModal();
+    } catch (error) {
+      console.error("Could not load service concerns and prices.", error);
+      showToast("Could not load service concerns and prices: " + error.message);
+    }
+  }
+
+  function viewJobEstimateModal(job) {
+    const items = Array.isArray(job.estimateItems) ? job.estimateItems : [];
+    const lines = items.length
+      ? items.map(function (item) {
+        return '<div class="job-estimate-line"><span>' + escapeHtml(item.name) + ' × ' + item.quantity + '</span><strong>' + money(item.quantity * item.unitPrice) + '</strong></div>';
+      }).join("")
+      : '<div class="empty-state">This job card has no saved item breakdown.</div>';
+    openModal("Estimated bill", job.id + " · " + job.customer + " · " + job.registration, [
+      '<div class="job-estimate-lines full">' + lines + '</div>',
+      '<div class="job-estimate-heading full"><strong>Estimated total</strong><strong>' + money(job.estimate) + '</strong></div>',
+      '<div class="form-field full"><span class="form-label">Customer concern / notes</span><p class="estimate-notes">' + escapeHtml(job.concern) + '</p></div>'
+    ].join(""), "Done", function () {});
+  }
+
+  function servicePartIssueRowHtml() {
+    const options = state.data.products.filter(function (product) { return product.stock > 0; }).map(function (product) {
+      const priceText = Number(product.price) > 0 ? money(product.price) : "selling price not set";
+      return '<option value="' + escapeHtml(product.id) + '"' + (Number(product.price) <= 0 ? " disabled" : "") + '>' +
+        escapeHtml(product.name) + ' · ' + escapeHtml(product.sku) + ' · ' + product.stock + ' in stock · ' + priceText + '</option>';
+    }).join("");
+    return '<div class="purchase-line service-part-line"><select name="productId" aria-label="Part to issue" required><option value="">Choose part</option>' + options + '</select>' +
+      '<input type="number" name="quantity" min="1" max="10000" step="1" value="1" aria-label="Part quantity" required>' +
+      '<button type="button" class="row-action" data-action="remove-service-part-line" aria-label="Remove part">×</button></div>';
+  }
+
+  function refreshServerSnapshot() {
+    const token = localStorage.getItem("torquedesk-token");
+    return fetch("/api/bootstrap", { headers: { "Authorization": "Bearer " + token } })
+      .then(async function (response) {
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Could not reload service data.");
+        mergeServerSnapshot(result);
+        saveData();
+        return result;
+      });
+  }
+
+  function serviceJobBillingModal(job) {
+    if (job.status === "Pending") {
+      showToast("Move the job to In Progress before issuing parts or creating its final bill.");
+      return;
+    }
+    const issuedParts = Array.isArray(job.issuedParts) ? job.issuedParts : [];
+    const issuedSummary = calculateTaxLines(issuedParts.map(function (item) {
+      return { amount: item.quantity * item.unitPrice, taxPercent: Number(item.taxPercent) || 0 };
+    }), state.taxSettings.mode);
+    const issuedTotal = issuedSummary.total;
+    const issuedRows = issuedParts.length ? issuedParts.map(function (item, index) {
+      return '<div class="job-estimate-line"><span>' + escapeHtml(item.productName) + ' × ' + item.quantity +
+        ' · ' + money(item.unitPrice) + ' each' + (item.taxPercent ? ' · ' + item.taxPercent + '% tax' : "") +
+        '</span><strong>' + money(issuedSummary.items[index].total) + '</strong></div>';
+    }).join("") : '<div class="empty-state">No parts issued to this job yet.</div>';
+    const fields = '<div class="form-field full"><span class="form-label">Issued parts · ' + money(issuedTotal) + '</span><div class="job-estimate-lines">' + issuedRows + '</div></div>' +
+      '<div class="form-field full"><span class="form-label">Issue inventory parts</span><div id="service-part-lines">' + servicePartIssueRowHtml() + '</div><button type="button" class="button button-secondary" data-action="add-service-part-line">Add another part</button><small class="form-help">Stock is deducted when parts are issued. The current selling price is saved to this job.</small></div>' +
+      (job.status !== "Pending" ? '<div class="form-field full"><button type="button" class="button button-primary" data-action="create-service-invoice" data-id="' + escapeHtml(job.id) + '">Create final bill &amp; complete job</button></div>' : "");
+    openModal("Parts & final bill", job.id + " · " + job.customer + " · " + job.registration, [
+      '<div class="form-field full"><div class="job-estimate-heading"><span>Estimate</span><strong>' + money(job.estimate) + '</strong></div><small class="form-help">The final bill will include issued parts and the labour/service amount you enter.</small></div>',
+      fields
+    ].join(""), "Issue selected parts", async function (form) {
+      const productIds = form.getAll("productId");
+      const quantities = form.getAll("quantity");
+      const items = [];
+      for (let index = 0; index < productIds.length; index += 1) {
+        if (!productIds[index] && !quantities[index]) continue;
+        const quantity = Number(quantities[index]);
+        if (!productIds[index] || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) {
+          showToast("Choose a part and enter a positive whole-number quantity.");
+          return false;
+        }
+        if (items.some(function (item) { return item.productId === productIds[index]; })) {
+          showToast("Each part can appear only once in an issue batch.");
+          return false;
+        }
+        items.push({ productId: productIds[index], quantity: quantity });
+      }
+      if (!items.length) {
+        showToast("Add at least one part, or create the final bill without parts.");
+        return false;
+      }
+      const batchId = typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : Date.now().toString(36) + Math.random().toString(36).slice(2);
+      await serviceRequest("/api/service/jobs/" + encodeURIComponent(job.id) + "/parts", { batchId, items });
+      await refreshServerSnapshot();
+      const updatedJob = state.data.jobs.find(function (item) { return item.id === job.id; });
+      showToast("Parts issued and inventory updated.");
+      if (updatedJob) serviceJobBillingModal(updatedJob);
+    });
+  }
+
+  function finalizeServiceInvoiceModal(job) {
+    const partsTotal = serviceTaxTotals(job, 0).total;
+    const initialSummary = serviceTaxTotals(job, Number(job.estimate || 0));
+    const initialTotal = initialSummary.total;
+    openModal("Create final service bill", job.id + " · parts " + money(partsTotal) + " · job will be marked completed", [
+      field("labourTotal", "Final labour / service charge (LKR)", { type: "number", min: 0, max: 100000000, step: 1, value: job.estimate || 0 }),
+      '<div class="form-field full" id="service-tax-preview"><span class="form-label">Subtotal before tax · ' + money(initialSummary.subtotal) + '</span><br><span class="form-help">Tax · ' + money(initialSummary.taxTotal) + ' · Total · ' + money(initialSummary.total) + '</span></div>',
+      field("paymentAmount", "Paid now (LKR)", { type: "number", min: 0, max: 100000000, step: 1, value: initialTotal, help: "Enter 0 for credit or a partial amount for part payment." }),
+      field("method", "Payment method", { options: ["Cash", "UPI", "Card", "Other"] }),
+      field("note", "Payment note", { required: false, full: true })
+    ].join(""), "Create bill", async function (form) {
+      const labourTotal = Number(form.get("labourTotal"));
+      const paymentAmount = Number(form.get("paymentAmount"));
+      const total = serviceTaxTotals(job, labourTotal).total;
+      if (!Number.isSafeInteger(labourTotal) || labourTotal < 0 ||
+          !Number.isSafeInteger(paymentAmount) || paymentAmount < 0 || paymentAmount > total) {
+        showToast("Enter a valid service charge and a payment no greater than the final total.");
+        return false;
+      }
+      const invoice = await serviceRequest("/api/service/jobs/" + encodeURIComponent(job.id) + "/invoice", {
+        labourTotal, paymentAmount, method: form.get("method"), note: String(form.get("note") || "").trim()
+      });
+      await refreshServerSnapshot();
+      const updatedJob = state.data.jobs.find(function (item) { return item.id === job.id; });
+      showToast("Final service bill " + invoice.id + " created.");
+      if (updatedJob && updatedJob.invoice) viewServiceInvoiceModal(updatedJob.invoice, updatedJob);
+    });
+    const form = document.getElementById("modal-form");
+    form.addEventListener("input", function () {
+      const paymentInput = form.elements.paymentAmount;
+      const previousTotal = Number(paymentInput.max);
+      const oldValue = Number(paymentInput.value);
+      const labourTotal = Number(form.elements.labourTotal.value);
+      if (!Number.isSafeInteger(labourTotal) || labourTotal < 0) return;
+      const summary = serviceTaxTotals(job, labourTotal);
+      paymentInput.max = String(summary.total);
+      if (oldValue === previousTotal) paymentInput.value = String(summary.total);
+      else if (oldValue > summary.total) paymentInput.value = String(summary.total);
+      document.getElementById("service-tax-preview").innerHTML =
+        '<span class="form-label">Subtotal before tax · ' + money(summary.subtotal) + '</span><br><span class="form-help">Tax · ' +
+        money(summary.taxTotal) + ' · Total · ' + money(summary.total) + '</span>';
+    });
+  }
+
+  function viewServiceInvoiceModal(invoice, job) {
+    const lines = invoice.items.map(function (item) {
+      return '<div class="job-estimate-line"><span>' + escapeHtml(item.description) + ' × ' + item.quantity +
+        ' · ' + money(item.unitPrice) + (item.taxPercent ? ' · ' + item.taxPercent + '% tax' : "") +
+        '</span><strong>' + money(Number.isSafeInteger(item.lineTotal) ? item.lineTotal : item.quantity * item.unitPrice) + '</strong></div>';
+    }).join("");
+    openModal("Final service bill", invoice.id + " · " + (job ? job.customer + " · " + job.registration : invoice.registration), [
+      '<div class="job-estimate-lines full">' + (lines || '<div class="empty-state">No bill items.</div>') + '</div>',
+      (invoice.taxMode && invoice.taxMode !== "disabled" ? '<div class="job-estimate-heading full"><span>Subtotal before tax</span><strong>' + money(invoice.subtotal) + '</strong></div><div class="job-estimate-heading full"><span>Tax</span><strong>' + money(invoice.taxTotal) + (invoice.taxMode === "inclusive" ? " included" : "") + '</strong></div>' : ""),
+      '<div class="job-estimate-heading full"><span>Total</span><strong>' + money(invoice.total) + '</strong></div>',
+      '<div class="job-estimate-heading full"><span>Paid</span><strong>' + money(invoice.paidAmount) + '</strong></div>',
+      '<div class="job-estimate-heading full"><span>Balance due</span><strong>' + money(invoice.balanceDue) + '</strong></div>',
+      '<div class="form-field full"><button type="button" class="button button-secondary" data-action="print-service-invoice" data-id="' + escapeHtml(invoice.id) + '">Print 80mm receipt</button></div>'
+    ].join(""), "Done", function () {});
+  }
+
+  function addJobModal() {
+    const mechanics = ["Manoj", "Karthik", "Suresh", "Unassigned"];
+    openModal("Create job card", "Check in a vehicle, select concerns and prepare an estimated bill.", [
+      field("customer", "Customer name"),
+      field("phone", "Phone number", { type: "tel" }),
+      field("vehicle", "Vehicle make & model"),
+      field("registration", "Registration number"),
+      field("odometerKm", "Current odometer (km)", { type: "number", min: 0, step: 1, value: 0 }),
+      field("mechanic", "Assign mechanic", { options: mechanics }),
+      serviceMenuFields(),
+      field("concern", "Additional customer concern / notes", { textarea: true, full: true, required: false, maxLength: 1000, placeholder: "Add details that are not in the service menu." })
+    ].join(""), "Create job card", function (form) {
+      const values = Object.fromEntries(form.entries());
+      const selectedItems = [];
+      let estimate = 0;
+      for (const serviceItemId of form.getAll("serviceItem")) {
+        const item = (state.data.serviceItems || []).find(function (entry) { return entry.id === serviceItemId; });
+        const quantity = Number(form.get("quantity-" + serviceItemId));
+        if (!item || item.unitPrice == null || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) {
+          showToast("Choose only priced service items and valid whole-number quantities.");
+          return false;
+        }
+        estimate += item.unitPrice * quantity;
+        if (!Number.isSafeInteger(estimate) || estimate > 100_000_000) {
+          showToast("The estimated bill exceeds the allowed amount.");
+          return false;
+        }
+        selectedItems.push({
+          serviceItemId: item.id,
+          name: item.name,
+          quantity: quantity,
+          unitPrice: item.unitPrice
+        });
+      }
+      const customerNotes = String(values.concern || "").trim();
+      if (!selectedItems.length && !customerNotes) {
+        showToast("Select a priced concern or enter the customer’s concern.");
+        return false;
+      }
+      const selectedNames = selectedItems.map(function (item) { return item.name; }).join(", ");
+      const concern = selectedNames && customerNotes
+        ? selectedNames + " — " + customerNotes
+        : selectedNames || customerNotes;
+      const job = {
+        id: "J-" + Date.now().toString(36).toUpperCase() + "-" + Math.random().toString(36).slice(2, 6).toUpperCase(),
+        customer: values.customer.trim(),
+        phone: values.phone.trim(),
+        vehicle: values.vehicle.trim(),
+        registration: values.registration.trim().toUpperCase(),
+        odometerKm: Number(values.odometerKm),
+        concern: concern,
+        mechanic: values.mechanic,
+        status: "Pending",
+        estimate: estimate,
+        estimateItems: selectedItems,
+        createdAt: Date.now(),
+        dueAt: Date.now() + day
+      };
+      state.data.jobs.unshift(job);
+      state.data.outbox.push(createSyncEvent("job.create", job));
+      saveData();
+      render();
+      showToast("Job card created with an estimated bill of " + money(estimate) + ".");
+      syncOutbox();
+    });
+    const form = document.getElementById("modal-form");
+    if (form) {
+      form.addEventListener("change", function (event) {
+        const checkbox = event.target.closest('input[name="serviceItem"]');
+        if (checkbox) {
+          const quantityInput = Array.from(form.querySelectorAll("[data-quantity-for]")).find(function (input) {
+            return input.dataset.quantityFor === checkbox.value;
+          });
+          if (quantityInput) quantityInput.disabled = !checkbox.checked;
+        }
+        updateJobEstimatePreview(form);
+      });
+      form.addEventListener("input", function () { updateJobEstimatePreview(form); });
+    }
+  }
+
+  function addToCart(product) {
+    if (product.stock < 1) {
+      showToast("This part is out of stock.");
+      return;
+    }
+    if (Number(product.price) <= 0) {
+      showToast("Set a selling price before selling this item.");
+      return;
+    }
+    const existing = state.cart.find(function (line) { return line.id === product.id; });
+    if (existing) {
+      if (existing.quantity >= product.stock) {
+        showToast("Only " + product.stock + " available in stock.");
+        return;
+      }
+      existing.quantity++;
+    } else {
+      state.cart.push({ id: product.id, name: product.name, price: Number(product.price), quantity: 1 });
+    }
+    render();
+  }
+
+  function updateCart(productId, delta) {
+    const line = state.cart.find(function (item) { return item.id === productId; });
+    const product = state.data.products.find(function (item) { return item.id === productId; });
+    if (!line || !product) return;
+    if (delta > 0 && line.quantity >= product.stock) {
+      showToast("Only " + product.stock + " available in stock.");
+      return;
+    }
+    line.quantity += delta;
+    if (line.quantity <= 0) state.cart = state.cart.filter(function (item) { return item.id !== productId; });
+    render();
+  }
+
+  function checkout() {
+    if (!state.cart.length) return;
+    const taxSummary = cartTaxTotals();
+    const paymentAmount = Number(document.getElementById("payment-amount").value);
+    if (!Number.isSafeInteger(paymentAmount) || paymentAmount < 0 || paymentAmount > taxSummary.total) {
+      showToast("Enter a whole-number payment from zero to the sale total.");
+      return;
+    }
+    for (const line of state.cart) {
+      const product = state.data.products.find(function (item) { return item.id === line.id; });
+      if (!product || product.stock < line.quantity) {
+        showToast("Stock changed for " + (product ? product.name : "a cart item") + ". Review the bill.");
+        render();
+        return;
+      }
+      if (Number(product.price) <= 0 || line.price !== Number(product.price)) {
+        showToast("Selling price changed for " + product.name + ". Review the bill.");
+        render();
+        return;
+      }
+    }
+    const customer = state.pendingCustomer || "Walk-in customer";
+    const method = document.getElementById("payment-method").value;
+    const sale = {
+      id: "S-" + Date.now().toString(36).toUpperCase() + "-" + Math.random().toString(36).slice(2, 7).toUpperCase(),
+      customer: customer,
+      total: taxSummary.total,
+      subtotal: taxSummary.subtotal,
+      taxTotal: taxSummary.taxTotal,
+      taxMode: state.taxSettings.mode,
+      method: method,
+      paid: paymentAmount,
+      due: taxSummary.total - paymentAmount,
+      date: Date.now(),
+      items: cartQuantity()
+    };
+    const previousData = state.data;
+    state.data = structuredCloneSafe(state.data);
+    state.data.outbox.push(createSyncEvent("sale", {
+        id: sale.id,
+        customer: sale.customer,
+        total: sale.total,
+        taxMode: sale.taxMode,
+        method: sale.method,
+        paymentAmount: paymentAmount,
+        date: sale.date,
+        items: state.cart.map(function (line) {
+          return { productId: line.id, quantity: line.quantity, price: line.price };
+        })
+      }));
+    state.cart.forEach(function (line) {
+      const product = state.data.products.find(function (item) { return item.id === line.id; });
+      product.stock -= line.quantity;
+    });
+    state.data.sales.unshift(sale);
+    if (!saveData()) {
+      state.data = previousData;
+      render();
+      return;
+    }
+    state.cart = [];
+    delete state.pendingCustomer;
+    state.view = "dashboard";
+    render();
+    showToast("Sale " + sale.id + " completed · paid " + money(paymentAmount) + " · due " + money(sale.due) + ".");
+    syncOutbox();
+  }
+
+  function exportInventory() {
+    const rows = [["SKU", "Barcode", "Part", "Category", "Rack", "Stock", "Minimum", "Cost", "Price", "Tax code", "Tax percent"]].concat(state.data.products.map(function (product) {
+      return [product.sku, product.barcode, product.name, product.category, product.rack, product.stock, product.minStock, product.cost, product.price, product.taxCode || "", product.taxPercent || 0];
+    }));
+    const csv = rows.map(function (row) { return row.map(function (value) { return '"' + String(value).replace(/"/g, '""') + '"'; }).join(","); }).join("\r\n");
+    saveFileFromBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), "torquedesk-inventory.csv");
+  }
+
+  function handleAction(action, target) {
+    const id = target.dataset.id;
+    if (location.protocol !== "file:" && !state.currentUser && action !== "close-modal" && action !== "close-scanner") {
+      showSignIn();
+      return;
+    }
+    const permissions = {
+      "add-product": ["owner", "storekeeper"],
+      "edit-price": ["owner", "storekeeper"],
+      "tax-settings": ["owner"],
+      "edit-product-tax": ["owner"],
+      "toggle-inventory-setup": ["owner", "storekeeper"],
+      "edit-barcode": ["owner", "storekeeper"],
+      "scan-barcode-for-product": ["owner", "storekeeper"],
+      "scan-barcode-for-new-product": ["owner", "storekeeper"],
+      "adjust-stock": ["owner", "storekeeper"],
+      "add-job": ["owner", "supervisor"],
+      "manage-service-items": ["owner", "supervisor"],
+      "service-job-billing": ["owner", "supervisor"],
+      "add-service-part-line": ["owner", "supervisor"],
+      "remove-service-part-line": ["owner", "supervisor"],
+      "create-service-invoice": ["owner", "supervisor"],
+      "view-service-invoice": ["owner", "supervisor"],
+      "print-service-invoice": ["owner", "cashier", "supervisor"],
+      "collect-service-payment": ["owner", "cashier"],
+      "advance-job": ["owner", "supervisor", "mechanic"],
+      "add-to-cart": ["owner", "cashier"],
+      "camera-scan": ["owner", "cashier"],
+      "cart-qty": ["owner", "cashier"],
+      "checkout": ["owner", "cashier"],
+      "customer-name": ["owner", "cashier"],
+      "export-inventory": ["owner", "storekeeper"],
+      "resolve-stock-conflict": ["owner", "storekeeper"],
+      "add-user": ["owner"],
+      "add-supplier": ["owner", "storekeeper"],
+      "create-purchase-order": ["owner", "storekeeper"],
+      "add-purchase-order-line": ["owner", "storekeeper"],
+      "remove-purchase-order-line": ["owner", "storekeeper"],
+      "print-purchase-order": ["owner", "storekeeper"],
+      "receive-purchase-order": ["owner", "storekeeper"],
+      "pay-supplier": ["owner", "storekeeper"],
+      "return-purchase-order": ["owner", "storekeeper"],
+      "close-cash-day": ["owner", "cashier"],
+      "clear-billing-search": ["owner", "cashier"],
+      "collect-sale-payment": ["owner", "cashier"],
+      "return-sale": ["owner", "cashier"],
+      "print-sale-receipt": ["owner", "cashier"],
+      "search-service": ["owner", "supervisor"],
+      "clear-service-search": ["owner", "supervisor"],
+      "download-customer-vehicle-template": ["owner"],
+      "choose-customer-vehicle-import": ["owner"],
+      "create-service-claim": ["owner", "supervisor"],
+      "update-service-claim": ["owner", "supervisor"],
+      "create-service-reminder": ["owner", "supervisor"],
+      "complete-service-reminder": ["owner", "supervisor"],
+      "job-photos": ["owner", "supervisor", "mechanic"],
+      "download-job-photo": ["owner", "supervisor", "mechanic"],
+      "run-report": ["owner"]
+    };
+    if (state.currentUser && permissions[action] && !permissions[action].includes(state.currentUser.role)) {
+      showToast("Your account does not have permission for this action.");
+      return;
+    }
+    if (action === "sync-control") {
+      if (!localStorage.getItem("torquedesk-token")) showSignIn();
+      else syncOutbox();
+      return;
+    }
+    if (action === "toggle-inventory-setup") {
+      state.inventoryNeedsSetupOnly = !state.inventoryNeedsSetupOnly;
+      render();
+      return;
+    }
+    if (action === "sign-out") { signOut(); return; }
+    if (action === "open-pos") { state.view = "pos"; render(); return; }
+    if (action === "manage-service-items") { manageServiceItems(); return; }
+    if (action === "view-job-estimate") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      if (job) viewJobEstimateModal(job);
+      return;
+    }
+    if (action === "service-job-billing") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      if (job) serviceJobBillingModal(job);
+      return;
+    }
+    if (action === "create-service-invoice") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      if (job) finalizeServiceInvoiceModal(job);
+      return;
+    }
+    if (action === "view-service-invoice") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      if (job && job.invoice) viewServiceInvoiceModal(job.invoice, job);
+      return;
+    }
+    if (action === "print-service-invoice") {
+      const invoice = (state.billing && state.billing.serviceInvoices || []).find(function (item) { return item.id === id; });
+      if (invoice) {
+        printServiceInvoice(invoice);
+      } else {
+        const job = state.data.jobs.find(function (item) { return item.invoice && item.invoice.id === id; });
+        if (job) printServiceInvoice({ ...job.invoice, customer: job.customer, registration: job.registration });
+      }
+      return;
+    }
+    if (action === "collect-service-payment") {
+      const invoice = state.billing && state.billing.serviceInvoices.find(function (item) { return item.id === id; });
+      if (invoice) collectServiceInvoicePaymentModal(invoice);
+      return;
+    }
+    if (action === "add-service-part-line") {
+      const lines = document.getElementById("service-part-lines");
+      if (lines) lines.insertAdjacentHTML("beforeend", servicePartIssueRowHtml());
+      return;
+    }
+    if (action === "remove-service-part-line") {
+      const lines = document.getElementById("service-part-lines");
+      if (lines && lines.children.length > 1) target.closest(".service-part-line").remove();
+      return;
+    }
+    if (action === "add-user") { addUserModal(); return; }
+    if (action === "add-supplier") { addSupplierModal(); return; }
+    if (action === "create-purchase-order") { createPurchaseOrderModal(); return; }
+    if (action === "add-purchase-order-line") {
+      const lines = document.getElementById("purchase-order-lines");
+      if (lines) lines.insertAdjacentHTML("beforeend", purchaseOrderLineHtml());
+      return;
+    }
+    if (action === "remove-purchase-order-line") {
+      const lines = document.getElementById("purchase-order-lines");
+      if (lines && lines.children.length > 1) target.closest(".purchase-line").remove();
+      return;
+    }
+    if (action === "print-purchase-order") {
+      const order = state.purchasing && state.purchasing.orders.find(function (item) { return item.id === id; });
+      if (order) printPurchaseOrder(order);
+      return;
+    }
+    if (action === "receive-purchase-order") {
+      const order = state.purchasing && state.purchasing.orders.find(function (item) { return item.id === id; });
+      if (order) receivePurchaseOrderModal(order);
+      return;
+    }
+    if (action === "pay-supplier") {
+      const supplier = state.purchasing && state.purchasing.suppliers.find(function (item) { return item.id === id; });
+      if (supplier) paySupplierModal(supplier);
+      return;
+    }
+    if (action === "return-purchase-order") {
+      const order = state.purchasing && state.purchasing.orders.find(function (item) { return item.id === id; });
+      if (order) returnPurchaseOrderModal(order);
+      return;
+    }
+    if (action === "close-cash-day") { if (state.billing && !state.billing.closing) closeCashModal(); return; }
+    if (action === "clear-billing-search") { loadBilling(""); return; }
+    if (action === "collect-sale-payment") {
+      const sale = state.billing && state.billing.sales.find(function (item) { return item.id === id; });
+      if (sale) collectPaymentModal(sale);
+      return;
+    }
+    if (action === "return-sale") {
+      const sale = state.billing && state.billing.sales.find(function (item) { return item.id === id; });
+      if (sale) returnSaleModal(sale);
+      return;
+    }
+    if (action === "print-sale-receipt") {
+      const sale = state.billing && state.billing.sales.find(function (item) { return item.id === id; });
+      if (sale) printSaleReceipt(sale);
+      return;
+    }
+    if (action === "search-service") { loadService(document.getElementById("service-search").value); return; }
+    if (action === "download-customer-vehicle-template") { downloadCustomerVehicleTemplate(); return; }
+    if (action === "choose-customer-vehicle-import") {
+      const fileInput = document.getElementById("vehicle-import-file");
+      if (fileInput) fileInput.click();
+      return;
+    }
+    if (action === "clear-service-search") {
+      state.serviceSearch = "";
+      loadService("");
+      return;
+    }
+    if (action === "download-job-photo") {
+      const match = String(target.getAttribute("href") || "").match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        showToast("This photo could not be downloaded.");
+        return;
+      }
+      const downloadName = target.getAttribute("download") || "vehicle-photo.jpg";
+      const nativeBridge = window.TorqueDeskAndroid;
+      if (nativeBridge && typeof nativeBridge.saveBase64File === "function") {
+        try {
+          nativeBridge.saveBase64File(downloadName, match[1], match[2]);
+        } catch (error) {
+          console.error("Android file save dialog could not be opened.", error);
+          showToast("Could not open the Android save dialog: " + error.message);
+        }
+        return;
+      }
+      const binary = atob(match[2]);
+      const bytes = Uint8Array.from(binary, function (character) { return character.charCodeAt(0); });
+      const objectUrl = URL.createObjectURL(new Blob([bytes], { type: match[1] }));
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = downloadName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function () { URL.revokeObjectURL(objectUrl); }, 1000);
+      return;
+    }
+    if (action === "create-service-claim" || action === "create-service-reminder" || action === "job-photos") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; }) ||
+        (state.service && state.service.jobs.find(function (item) { return item.id === id; }));
+      if (!job) { showToast("Service job was not found."); return; }
+      if (action === "create-service-claim") createServiceClaimModal(job);
+      else if (action === "create-service-reminder") createServiceReminderModal(job);
+      else jobPhotosModal(job);
+      return;
+    }
+    if (action === "update-service-claim") {
+      const claim = state.service && state.service.claims.find(function (item) { return item.id === id; });
+      if (claim) updateServiceClaimModal(claim);
+      return;
+    }
+    if (action === "complete-service-reminder") {
+      serviceRequest("/api/service/reminders/" + encodeURIComponent(id) + "/status", { status: "Completed" })
+        .then(function () { return loadService(state.serviceSearch); })
+        .then(function () { showToast("Reminder marked handled."); })
+        .catch(function (error) { console.error("Could not update service reminder.", error); showToast(error.message); });
+      return;
+    }
+    if (action === "run-report") {
+      loadReports(document.getElementById("report-from").value, document.getElementById("report-to").value);
+      return;
+    }
+    if (action === "add-product") { addProductModal(); return; }
+    if (action === "edit-price") { const product = state.data.products.find(function (item) { return item.id === id; }); if (product) editPriceModal(product); return; }
+    if (action === "tax-settings") { taxSettingsModal(); return; }
+    if (action === "edit-product-tax") { const product = state.data.products.find(function (item) { return item.id === id; }); if (product) editProductTaxModal(product); return; }
+    if (action === "edit-barcode") { const product = state.data.products.find(function (item) { return item.id === id; }); if (product) editBarcodeModal(product); return; }
+    if (action === "scan-barcode-for-product") {
+      const product = state.data.products.find(function (item) { return item.id === id; });
+      if (product) startBarcodeScanner(function (code) { editBarcodeModal(product, code); });
+      return;
+    }
+    if (action === "scan-barcode-for-new-product") {
+      const form = document.getElementById("modal-form");
+      const values = form ? Object.fromEntries(new FormData(form).entries()) : {};
+      startBarcodeScanner(function (code) {
+        addProductModal(Object.assign({}, values, { sku: values.sku.trim() || code, barcode: code }));
+        showToast("Barcode scanned. Check it and save the part.");
+      }, function () {
+        addProductModal(values);
+      });
+      return;
+    }
+    if (action === "camera-scan") { startBarcodeScanner(addScannedPart); return; }
+    if (action === "add-job") { addJobModal(); return; }
+    if (action === "export-inventory") { exportInventory(); return; }
+    if (action === "close-modal" || action === "close-scanner") {
+      stopBarcodeScanner();
+      document.getElementById("modal-root").innerHTML = "";
+      return;
+    }
+    if (action === "add-to-cart") { const product = state.data.products.find(function (item) { return item.id === id; }); if (product) addToCart(product); return; }
+    if (action === "cart-qty") { updateCart(id, Number(target.dataset.change)); return; }
+    if (action === "checkout") { checkout(); return; }
+    if (action === "adjust-stock") { const product = state.data.products.find(function (item) { return item.id === id; }); if (product) adjustStockModal(product); return; }
+    if (action === "resolve-stock-conflict") {
+      const conflict = state.data.conflicts.find(function (item) { return Number(item.id) === Number(id); });
+      if (conflict) resolveStockConflictModal(conflict);
+      return;
+    }
+    if (action === "advance-job") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      if (job) {
+        if (state.currentUser && state.currentUser.role === "mechanic" &&
+            job.mechanic.toLowerCase() !== state.currentUser.displayName.toLowerCase()) {
+          showToast("Mechanics can update only their assigned jobs.");
+          return;
+        }
+        job.status = job.status === "Pending" ? "In Progress" : job.status === "In Progress" ? "Completed" : job.status;
+        state.data.outbox.push(createSyncEvent("job.status", { id: job.id, status: job.status }));
+        saveData();
+        render();
+        showToast(job.id + " marked " + job.status.toLowerCase() + ".");
+        syncOutbox();
+      }
+      return;
+    }
+    if (action === "customer-name") {
+      openModal("Add customer", "Attach a customer name to this sale.", [field("customer", "Customer name", { placeholder: "Customer name" })].join(""), "Save customer", function (form) {
+        state.pendingCustomer = form.get("customer").trim();
+        render();
+        showToast("Customer added to current bill.");
+      });
+    }
+  }
+
+  document.addEventListener("click", function (event) {
+    const viewButton = event.target.closest("[data-view]");
+    if (viewButton) {
+      if (location.protocol !== "file:" && !state.currentUser) {
+        showSignIn();
+        return;
+      }
+      state.view = viewButton.dataset.view;
+      document.getElementById("sidebar").classList.remove("open");
+      render();
+      if (state.view === "users") loadUsers();
+      if (state.view === "purchasing") loadPurchasing();
+      if (state.view === "billing") loadBilling();
+      if (state.view === "service") loadService();
+      if (state.view === "reports") loadReports();
+      return;
+    }
+    const actionButton = event.target.closest("[data-action]");
+    if (actionButton) {
+      if (actionButton.dataset.action === "download-job-photo") event.preventDefault();
+      handleAction(actionButton.dataset.action, actionButton);
+    }
+  });
+
+  document.addEventListener("submit", function (event) {
+    if (event.target.id === "billing-search-form") {
+      event.preventDefault();
+      const input = document.getElementById("billing-search");
+      loadBilling(input ? input.value : "");
+    }
+  });
+
+  document.addEventListener("input", function (event) {
+    if (event.target.id === "inventory-search") {
+      const cursor = event.target.selectionStart;
+      state.inventorySearch = event.target.value;
+      render();
+      const input = document.getElementById("inventory-search");
+      input.focus();
+      input.setSelectionRange(cursor, cursor);
+    }
+    if (event.target.id === "pos-search") {
+      const cursor = event.target.selectionStart;
+      state.posSearch = event.target.value;
+      const scannedProduct = findProductByCode(state.posSearch);
+      if (scannedProduct && scannedProduct.stock > 0) {
+        state.posSearch = "";
+        addToCart(scannedProduct);
+      } else {
+        render();
+        const input = document.getElementById("pos-search");
+        input.focus();
+        input.setSelectionRange(cursor, cursor);
+      }
+    }
+  });
+
+  document.addEventListener("change", function (event) {
+    if (event.target.id === "vehicle-import-file") {
+      importCustomerVehicleCsv(event.target);
+      return;
+    }
+    if (event.target.id === "inventory-category") {
+      state.inventoryCategory = event.target.value;
+      render();
+    }
+    if (event.target.id === "job-filter") {
+      state.jobFilter = event.target.value;
+      render();
+    }
+  });
+
+  document.getElementById("mobile-menu").addEventListener("click", function () {
+    document.getElementById("sidebar").classList.toggle("open");
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") {
+      stopBarcodeScanner();
+      document.getElementById("modal-root").innerHTML = "";
+    }
+  });
+
+  render();
+  window.addEventListener("online", syncOutbox);
+  window.addEventListener("offline", updateSyncStatus);
+  window.addEventListener("pagehide", stopBarcodeScanner);
+  restoreSession();
+}());

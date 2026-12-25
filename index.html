@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f6f8">
+    <link rel="manifest" href="/APP/manifest.webmanifest">
+    <title>TorqueDesk | Dealer operations</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar">
+        <a class="brand" href="#" aria-label="TorqueDesk home">
+          <span class="brand-mark">T</span>
+          <span class="brand-copy"><strong>torque<span>desk</span></strong><small>DEALER OPERATIONS</small></span>
+        </a>
+        <div class="nav-label">WORKSPACE</div>
+        <nav class="main-nav" aria-label="Main navigation">
+          <button class="nav-item active" data-view="dashboard"><span class="nav-icon">◫</span>Overview</button>
+          <button class="nav-item" data-view="inventory"><span class="nav-icon">▦</span>Inventory<span class="nav-count" id="nav-stock-count">0</span></button>
+          <button class="nav-item" data-view="pos"><span class="nav-icon">▤</span>Point of sale</button>
+          <button class="nav-item" data-view="billing"><span class="nav-icon">＄</span>Billing & cash</button>
+          <button class="nav-item" data-view="jobs"><span class="nav-icon">⚙</span>Service jobs<span class="nav-count" id="nav-job-count">0</span></button>
+          <button class="nav-item" data-view="service"><span class="nav-icon">▣</span>Vehicles & claims</button>
+          <button class="nav-item" data-view="purchasing"><span class="nav-icon">⇄</span>Purchasing</button>
+          <button class="nav-item" data-view="reports"><span class="nav-icon">▥</span>Reports</button>
+          <button class="nav-item" data-view="users"><span class="nav-icon">♙</span>Staff & access</button>
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="help-card"><span class="help-icon">?</span><strong>Need a hand?</strong><p>Your operations, all in one place.</p></div>
+          <div class="user-profile">
+            <div class="avatar">RK</div>
+            <div><strong id="signed-in-user">Ravi Kumar</strong><small id="signed-in-role">Administrator</small></div>
+            <span class="more">···</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-area">
+        <header class="topbar">
+          <button class="mobile-menu" id="mobile-menu" aria-label="Open navigation">☰</button>
+          <div class="breadcrumb"><span>Workspace</span><b>/</b><strong id="breadcrumb-current">Overview</strong></div>
+          <div class="top-actions">
+            <span class="today" id="today-label"></span>
+            <span class="demo-label">DEMO DATA</span>
+            <button class="sync-status" id="sync-control" data-action="sync-control" type="button">Checking sync…</button>
+            <button class="logout-button" id="sign-out" data-action="sign-out" type="button">Sign out</button>
+            <button class="icon-button notification-button" aria-label="Notifications">♧<i></i></button>
+            <div class="top-avatar">RK</div>
+          </div>
+        </header>
+        <div id="view-root" class="view-root" tabindex="-1"></div>
+      </main>
+    </div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="modal-root"></div>
+    <script src="/inventory-data.js"></script>
+    <script src="/barcode-detector-ponyfill.js"></script>
+    <script src="/tax-rules.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

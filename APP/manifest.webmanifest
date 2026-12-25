@@ -1,0 +1,31 @@
+{
+  "id": "/APP/",
+  "name": "TorqueDesk",
+  "short_name": "TorqueDesk",
+  "description": "Installable mobile app for TorqueDesk dealer operations.",
+  "start_url": "/APP/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f5f6f8",
+  "theme_color": "#f5f6f8",
+  "icons": [
+    {
+      "src": "/APP/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/APP/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/APP/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
