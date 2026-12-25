@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, backup as backupDatabase } from "node:sqlite";
 import {
   createHash,
   pbkdf2Sync,
@@ -8,8 +8,9 @@ import {
   randomUUID,
   timingSafeEqual
 } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { existsSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import "./inventory-data.js";
@@ -18,8 +19,13 @@ import "./tax-rules.js";
 const ROOT = fileURLToPath(new URL(".", import.meta.url));
 const PASSWORD_ROUNDS = 310_000;
 const SESSION_SECONDS = 12 * 60 * 60;
+const REORDER_LOOKBACK_DAYS = 90;
+const REORDER_BUFFER_DAYS = 14;
+const DEFAULT_SUPPLIER_LEAD_TIME_DAYS = 14;
+const BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const BACKUP_RETENTION_COUNT = 14;
 const ROLES = new Set(["owner", "cashier", "storekeeper", "supervisor", "mechanic"]);
-const ALLOWED_PAYMENT_METHODS = new Set(["Cash", "UPI", "Card"]);
+const ALLOWED_PAYMENT_METHODS = new Set(["Cash", "Bank transfer"]);
 const PUBLIC_FILES = new Set(["index.html", "styles.css", "app.js", "tax-rules.js", "inventory-data.js", "manifest.json", "service-worker.js", "barcode-detector-ponyfill.js", "zxing_reader.wasm", "APP/manifest.webmanifest", "APP/icon.svg", "APP/icon-192.png", "APP/icon-512.png"]);
 const SEED_PRODUCTS = globalThis.TORQUEDESK_IMPORT_PRODUCTS;
 const { allocateReturnedAmount, calculateTaxLines } = globalThis.TorqueDeskTax;
@@ -71,6 +77,112 @@ function verifyPassword(password, storedHash) {
   }
 }
 
+function migrateBankTransferMethods(db) {
+  const tables = [
+    {
+      name: "sales",
+      columns: "id,customer,total,subtotal,tax_total,tax_mode,method,sold_at,user_id",
+      create: name => `CREATE TABLE ${name} (
+        id TEXT PRIMARY KEY,
+        customer TEXT NOT NULL,
+        total INTEGER NOT NULL CHECK(total >= 0),
+        subtotal INTEGER NOT NULL DEFAULT 0 CHECK(subtotal >= 0),
+        tax_total INTEGER NOT NULL DEFAULT 0 CHECK(tax_total >= 0),
+        tax_mode TEXT NOT NULL DEFAULT 'disabled' CHECK(tax_mode IN ('disabled','inclusive','exclusive')),
+        method TEXT NOT NULL CHECK(method IN ('Cash','Bank transfer','UPI','Card')),
+        sold_at INTEGER NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id)
+      )`
+    },
+    {
+      name: "sale_ledger",
+      columns: "id,sale_id,entry_type,amount,method,recorded_at,note,user_id",
+      create: name => `CREATE TABLE ${name} (
+        id TEXT PRIMARY KEY,
+        sale_id TEXT NOT NULL REFERENCES sales(id),
+        entry_type TEXT NOT NULL CHECK(entry_type IN ('payment','refund')),
+        amount INTEGER NOT NULL CHECK(amount > 0),
+        method TEXT NOT NULL CHECK(method IN ('Cash','Bank transfer','UPI','Card','Other')),
+        recorded_at INTEGER NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        user_id INTEGER NOT NULL REFERENCES users(id)
+      )`
+    },
+    {
+      name: "service_invoice_payments",
+      columns: "id,invoice_id,amount,method,paid_at,note,user_id",
+      create: name => `CREATE TABLE ${name} (
+        id TEXT PRIMARY KEY,
+        invoice_id TEXT NOT NULL REFERENCES service_invoices(id),
+        amount INTEGER NOT NULL CHECK(amount > 0),
+        method TEXT NOT NULL CHECK(method IN ('Cash','Bank transfer','UPI','Card','Other')),
+        paid_at INTEGER NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        user_id INTEGER NOT NULL REFERENCES users(id)
+      )`
+    },
+    {
+      name: "sale_returns",
+      columns: "id,sale_id,reason,refund_method,restocked,total,refund_amount,returned_at,user_id",
+      create: name => `CREATE TABLE ${name} (
+        id TEXT PRIMARY KEY,
+        sale_id TEXT NOT NULL REFERENCES sales(id),
+        reason TEXT NOT NULL,
+        refund_method TEXT NOT NULL CHECK(refund_method IN ('Cash','Bank transfer','UPI','Card','Other')),
+        restocked INTEGER NOT NULL CHECK(restocked IN (0,1)),
+        total INTEGER NOT NULL CHECK(total >= 0),
+        refund_amount INTEGER NOT NULL CHECK(refund_amount >= 0),
+        returned_at INTEGER NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id)
+      )`
+    },
+    {
+      name: "supplier_payments",
+      columns: "id,supplier_id,purchase_order_id,amount,method,reference,paid_at,note,created_by",
+      create: name => `CREATE TABLE ${name} (
+        id TEXT PRIMARY KEY,
+        supplier_id TEXT NOT NULL REFERENCES suppliers(id),
+        purchase_order_id TEXT REFERENCES purchase_orders(id),
+        amount INTEGER NOT NULL CHECK(amount > 0),
+        method TEXT NOT NULL CHECK(method IN ('Cash','Bank transfer','Cheque','Card','Other')),
+        reference TEXT NOT NULL DEFAULT '',
+        paid_at INTEGER NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        created_by INTEGER NOT NULL REFERENCES users(id)
+      )`
+    }
+  ];
+
+  for (const table of tables) {
+    const current = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table.name);
+    if (!current || current.sql.includes("'Bank transfer'")) continue;
+    const replacement = table.name + "_bank_transfer_new";
+    db.exec("PRAGMA foreign_keys=OFF");
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      db.exec(table.create(replacement));
+      db.exec(`INSERT INTO ${replacement} (${table.columns}) SELECT ${table.columns} FROM ${table.name}`);
+      db.exec(`DROP TABLE ${table.name}`);
+      db.exec(`ALTER TABLE ${replacement} RENAME TO ${table.name}`);
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* The migration may already have rolled back. */ }
+      throw error;
+    } finally {
+      db.exec("PRAGMA foreign_keys=ON");
+    }
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS sale_ledger_sale_date ON sale_ledger(sale_id,recorded_at);
+    CREATE INDEX IF NOT EXISTS sale_returns_sale_date ON sale_returns(sale_id,returned_at);
+    CREATE INDEX IF NOT EXISTS service_invoice_payments_date ON service_invoice_payments(paid_at);
+    CREATE INDEX IF NOT EXISTS supplier_payments_supplier_date ON supplier_payments(supplier_id,paid_at)
+  `);
+  const violations = db.prepare("PRAGMA foreign_key_check").all();
+  if (violations.length) throw new Error("Payment method migration found invalid foreign-key references.");
+}
+
 export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PRODUCTS) {
   mkdirSync(resolve(dbPath, ".."), { recursive: true });
   const db = openDatabase(dbPath);
@@ -117,7 +229,7 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       subtotal INTEGER NOT NULL DEFAULT 0 CHECK(subtotal >= 0),
       tax_total INTEGER NOT NULL DEFAULT 0 CHECK(tax_total >= 0),
       tax_mode TEXT NOT NULL DEFAULT 'disabled' CHECK(tax_mode IN ('disabled','inclusive','exclusive')),
-      method TEXT NOT NULL CHECK(method IN ('Cash','UPI','Card')),
+      method TEXT NOT NULL CHECK(method IN ('Cash','Bank transfer','UPI','Card')),
       sold_at INTEGER NOT NULL,
       user_id INTEGER NOT NULL REFERENCES users(id)
     );
@@ -141,6 +253,7 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       registration TEXT NOT NULL,
       concern TEXT NOT NULL,
       mechanic TEXT NOT NULL,
+      supervisor TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL CHECK(status IN ('Pending','In Progress','Completed')),
       estimate INTEGER NOT NULL CHECK(estimate >= 0),
       created_at INTEGER NOT NULL,
@@ -212,7 +325,7 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       id TEXT PRIMARY KEY,
       invoice_id TEXT NOT NULL REFERENCES service_invoices(id),
       amount INTEGER NOT NULL CHECK(amount > 0),
-      method TEXT NOT NULL CHECK(method IN ('Cash','UPI','Card','Other')),
+      method TEXT NOT NULL CHECK(method IN ('Cash','Bank transfer','UPI','Card','Other')),
       paid_at INTEGER NOT NULL,
       note TEXT NOT NULL DEFAULT '',
       user_id INTEGER NOT NULL REFERENCES users(id)
@@ -269,6 +382,7 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       phone TEXT NOT NULL DEFAULT '',
       email TEXT NOT NULL DEFAULT '',
       address TEXT NOT NULL DEFAULT '',
+      lead_time_days INTEGER NOT NULL DEFAULT 14 CHECK(lead_time_days BETWEEN 1 AND 365),
       opening_balance INTEGER NOT NULL DEFAULT 0 CHECK(opening_balance >= 0),
       created_at INTEGER NOT NULL
     );
@@ -279,7 +393,10 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       ordered_at INTEGER NOT NULL,
       expected_at INTEGER,
       notes TEXT NOT NULL DEFAULT '',
-      created_by INTEGER NOT NULL REFERENCES users(id)
+      created_by INTEGER NOT NULL REFERENCES users(id),
+      is_draft INTEGER NOT NULL DEFAULT 0 CHECK(is_draft IN (0,1)),
+      approved_by INTEGER REFERENCES users(id),
+      approved_at INTEGER
     );
     CREATE TABLE IF NOT EXISTS purchase_order_items (
       id TEXT PRIMARY KEY,
@@ -342,7 +459,7 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       sale_id TEXT NOT NULL REFERENCES sales(id),
       entry_type TEXT NOT NULL CHECK(entry_type IN ('payment','refund')),
       amount INTEGER NOT NULL CHECK(amount > 0),
-      method TEXT NOT NULL CHECK(method IN ('Cash','UPI','Card','Other')),
+      method TEXT NOT NULL CHECK(method IN ('Cash','Bank transfer','UPI','Card','Other')),
       recorded_at INTEGER NOT NULL,
       note TEXT NOT NULL DEFAULT '',
       user_id INTEGER NOT NULL REFERENCES users(id)
@@ -351,7 +468,7 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       id TEXT PRIMARY KEY,
       sale_id TEXT NOT NULL REFERENCES sales(id),
       reason TEXT NOT NULL,
-      refund_method TEXT NOT NULL CHECK(refund_method IN ('Cash','UPI','Card','Other')),
+      refund_method TEXT NOT NULL CHECK(refund_method IN ('Cash','Bank transfer','UPI','Card','Other')),
       restocked INTEGER NOT NULL CHECK(restocked IN (0,1)),
       total INTEGER NOT NULL CHECK(total >= 0),
       refund_amount INTEGER NOT NULL CHECK(refund_amount >= 0),
@@ -429,7 +546,34 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       details TEXT NOT NULL,
       created_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS backup_runs (
+      id TEXT PRIMARY KEY,
+      status TEXT NOT NULL CHECK(status IN ('Verified','Failed')),
+      file_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0 CHECK(size_bytes >= 0),
+      integrity_result TEXT NOT NULL DEFAULT '',
+      row_counts_json TEXT NOT NULL DEFAULT '{}',
+      error TEXT NOT NULL DEFAULT '',
+      created_by INTEGER REFERENCES users(id)
+    );
   `);
+  migrateBankTransferMethods(db);
+  const supplierColumns = new Set(db.prepare("PRAGMA table_info(suppliers)").all().map(column => column.name));
+  if (!supplierColumns.has("lead_time_days")) {
+    db.exec("ALTER TABLE suppliers ADD COLUMN lead_time_days INTEGER NOT NULL DEFAULT 14 CHECK(lead_time_days BETWEEN 1 AND 365)");
+  }
+  const purchaseOrderColumns = new Set(db.prepare("PRAGMA table_info(purchase_orders)").all().map(column => column.name));
+  if (!purchaseOrderColumns.has("is_draft")) {
+    db.exec("ALTER TABLE purchase_orders ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0 CHECK(is_draft IN (0,1))");
+  }
+  if (!purchaseOrderColumns.has("approved_by")) {
+    db.exec("ALTER TABLE purchase_orders ADD COLUMN approved_by INTEGER REFERENCES users(id)");
+  }
+  if (!purchaseOrderColumns.has("approved_at")) {
+    db.exec("ALTER TABLE purchase_orders ADD COLUMN approved_at INTEGER");
+    db.exec("UPDATE purchase_orders SET approved_at=ordered_at WHERE is_draft=0");
+  }
   const productColumns = new Set(db.prepare("PRAGMA table_info(products)").all().map(column => column.name));
   if (!productColumns.has("tax_code")) db.exec("ALTER TABLE products ADD COLUMN tax_code TEXT NOT NULL DEFAULT ''");
   if (!productColumns.has("tax_percent")) db.exec("ALTER TABLE products ADD COLUMN tax_percent INTEGER NOT NULL DEFAULT 0 CHECK(tax_percent BETWEEN 0 AND 100)");
@@ -476,6 +620,7 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
   if (!jobColumns.has("odometer_km")) {
     db.exec("ALTER TABLE jobs ADD COLUMN odometer_km INTEGER NOT NULL DEFAULT 0 CHECK(odometer_km >= 0)");
   }
+  if (!jobColumns.has("supervisor")) db.exec("ALTER TABLE jobs ADD COLUMN supervisor TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("completed_at")) {
     db.exec("ALTER TABLE jobs ADD COLUMN completed_at INTEGER");
     db.exec("UPDATE jobs SET completed_at=created_at WHERE status='Completed'");
@@ -548,6 +693,160 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
   }
   db.close();
   return generatedPassword;
+}
+
+function verifyDatabaseCopy(db) {
+  const integrityRows = db.prepare("PRAGMA integrity_check").all();
+  const integrityResult = integrityRows.length === 1
+    ? String(Object.values(integrityRows[0])[0] || "")
+    : "";
+  if (integrityResult !== "ok") throw new Error("SQLite integrity_check did not return ok.");
+  const foreignKeyViolations = db.prepare("PRAGMA foreign_key_check").all();
+  if (foreignKeyViolations.length) {
+    throw new Error("Restored database has " + foreignKeyViolations.length + " foreign-key violation(s).");
+  }
+  const tableNames = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()
+    .map(row => row.name));
+  const requiredTables = ["users", "products", "sales", "purchase_orders"];
+  const missingTables = requiredTables.filter(name => !tableNames.has(name));
+  if (missingTables.length) {
+    throw new Error("Restored database is missing required tables: " + missingTables.join(", ") + ".");
+  }
+  const rowCounts = Object.fromEntries(requiredTables.map(name => [
+    name,
+    db.prepare("SELECT COUNT(*) AS count FROM " + name).get().count
+  ]));
+  return { integrityResult, rowCounts };
+}
+
+async function pruneBackupFiles(backupDir) {
+  const entries = (await readdir(backupDir, { withFileTypes: true }))
+    .filter(entry => entry.isFile() && /^torquedesk-backup-[\w-]+\.sqlite3$/.test(entry.name));
+  const files = await Promise.all(entries.map(async entry => ({
+    name: entry.name,
+    modifiedAt: (await stat(join(backupDir, entry.name))).mtimeMs
+  })));
+  files.sort((left, right) => right.modifiedAt - left.modifiedAt);
+  for (const file of files.slice(BACKUP_RETENTION_COUNT)) {
+    await rm(join(backupDir, file.name), { force: true });
+  }
+}
+
+async function performBackupRecoveryCheck(dbPath, backupDir, createdBy) {
+  const id = randomUUID();
+  const createdAt = Date.now();
+  const fileName = "torquedesk-backup-" +
+    new Date(createdAt).toISOString().replace(/[:.]/g, "-") + "-" + id + ".sqlite3";
+  const backupPath = join(backupDir, fileName);
+  let sourceDb;
+  let restoreDirectory;
+  let sizeBytes = 0;
+  let integrityResult = "";
+  let rowCounts = {};
+  let backupVerified = false;
+  try {
+    sourceDb = openDatabase(dbPath);
+    await mkdir(backupDir, { recursive: true });
+    await backupDatabase(sourceDb, backupPath);
+    sizeBytes = (await stat(backupPath)).size;
+
+    const backupDb = openDatabase(backupPath);
+    try {
+      const backupCheck = verifyDatabaseCopy(backupDb);
+      integrityResult = backupCheck.integrityResult;
+      rowCounts = backupCheck.rowCounts;
+    } finally {
+      backupDb.close();
+    }
+
+    restoreDirectory = await mkdtemp(join(tmpdir(), "torquedesk-restore-check-"));
+    const restoredPath = join(restoreDirectory, "restored.sqlite3");
+    await copyFile(backupPath, restoredPath);
+    const restoredDb = openDatabase(restoredPath);
+    try {
+      const restoredCheck = verifyDatabaseCopy(restoredDb);
+      if (JSON.stringify(restoredCheck.rowCounts) !== JSON.stringify(rowCounts)) {
+        throw new Error("Restored database row counts do not match the verified backup.");
+      }
+    } finally {
+      restoredDb.close();
+    }
+    backupVerified = true;
+
+    await pruneBackupFiles(backupDir);
+    const db = openDatabase(dbPath);
+    try {
+      db.prepare(`
+        INSERT INTO backup_runs
+          (id,status,file_name,created_at,size_bytes,integrity_result,row_counts_json,error,created_by)
+        VALUES (?,'Verified',?,?,?,?,?,'',?)
+      `).run(id, fileName, createdAt, sizeBytes, integrityResult, JSON.stringify(rowCounts), createdBy);
+    } finally {
+      db.close();
+    }
+    return { id, status: "Verified", fileName, createdAt, sizeBytes, integrityResult, rowCounts };
+  } catch (error) {
+    let message = String(error.message || error).slice(0, 1000);
+    if (!backupVerified) {
+      try {
+        await rm(backupPath, { force: true });
+      } catch (cleanupError) {
+        message = (message + " Incomplete backup cleanup failed: " + cleanupError.message).slice(0, 1000);
+      }
+    }
+    try {
+      const db = openDatabase(dbPath);
+      try {
+        db.prepare(`
+          INSERT INTO backup_runs
+            (id,status,file_name,created_at,size_bytes,integrity_result,row_counts_json,error,created_by)
+          VALUES (?,'Failed',?,?,?,?,?,?,?)
+        `).run(id, fileName, createdAt, sizeBytes, integrityResult, JSON.stringify(rowCounts), message, createdBy);
+      } finally {
+        db.close();
+      }
+    } catch (recordError) {
+      throw new AggregateError([error, recordError], "Backup recovery test failed and its error could not be recorded.");
+    }
+    throw new Error("Backup recovery test failed: " + message, { cause: error });
+  } finally {
+    if (sourceDb) sourceDb.close();
+    if (restoreDirectory) await rm(restoreDirectory, { recursive: true, force: true });
+  }
+}
+
+function createBackupManager(dbPath, backupDir) {
+  let inFlight = null;
+  return {
+    run(createdBy = null) {
+      if (!inFlight) {
+        inFlight = performBackupRecoveryCheck(dbPath, backupDir, createdBy)
+          .finally(() => { inFlight = null; });
+      }
+      return inFlight;
+    },
+    list() {
+      const db = openDatabase(dbPath);
+      try {
+        return db.prepare(`
+          SELECT id,status,file_name AS fileName,created_at AS createdAt,size_bytes AS sizeBytes,
+            integrity_result AS integrityResult,row_counts_json AS rowCountsJson,error
+          FROM backup_runs ORDER BY created_at DESC LIMIT 10
+        `).all().map(row => ({
+          id: row.id,
+          status: row.status,
+          fileName: row.fileName,
+          createdAt: row.createdAt,
+          sizeBytes: row.sizeBytes,
+          integrityResult: row.integrityResult,
+          rowCounts: JSON.parse(row.rowCountsJson),
+          error: row.error
+        }));
+      } finally {
+        db.close();
+      }
+    }
+  };
 }
 
 function jsonResponse(res, status, value) {
@@ -842,6 +1141,10 @@ function applyJobCreateEvent(db, event, user) {
   if (alreadyProcessed) return { eventId, conflicts: [] };
   const job = event.payload;
   if (!job || typeof job !== "object") throw new Error("Job card details are missing.");
+  const supervisor = job.supervisor == null ? "" : job.supervisor;
+  if (typeof supervisor !== "string" || supervisor.length > 500) {
+    throw new Error("Job card supervisor is invalid.");
+  }
   for (const key of ["id", "customer", "phone", "vehicle", "registration", "concern", "mechanic"]) {
     const maxLength = key === "concern" ? 4000 : 500;
     if (typeof job[key] !== "string" || !job[key].trim() || job[key].length > maxLength) {
@@ -881,10 +1184,10 @@ function applyJobCreateEvent(db, event, user) {
   const registration = job.registration.trim().toUpperCase();
   recordEvent(db, eventId, event.type, user);
   db.prepare(`
-    INSERT INTO jobs (id,customer,phone,vehicle,registration,concern,mechanic,status,estimate,created_at,due_at,created_by,odometer_km)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+    INSERT INTO jobs (id,customer,phone,vehicle,registration,concern,mechanic,supervisor,status,estimate,created_at,due_at,created_by,odometer_km)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(job.id, job.customer.trim(), job.phone.trim(), job.vehicle.trim(), registration,
-    job.concern.trim(), job.mechanic.trim(), "Pending", job.estimate, job.createdAt, job.dueAt, user.id, odometerKm);
+    job.concern.trim(), job.mechanic.trim(), supervisor.trim(), "Pending", job.estimate, job.createdAt, job.dueAt, user.id, odometerKm);
   const insertEstimateItem = db.prepare(`
     INSERT INTO job_estimate_items (job_id,service_item_id,name,quantity,unit_price)
     VALUES (?,?,?,?,?)
@@ -900,7 +1203,7 @@ function applyJobCreateEvent(db, event, user) {
       current_mileage=MAX(vehicles.current_mileage,excluded.current_mileage),updated_at=excluded.updated_at
   `).run(registration, job.customer.trim(), job.phone.trim(), job.vehicle.trim(), odometerKm, job.createdAt);
   logAudit(db, user.id, "job.created", "job", job.id, {
-    registration, odometerKm, estimate: job.estimate, estimateItemCount: estimateItems.length
+    registration, odometerKm, supervisor: supervisor.trim(), estimate: job.estimate, estimateItemCount: estimateItems.length
   });
   return { eventId, conflicts: [] };
 }
@@ -1105,10 +1408,104 @@ function purchasingUser(req, dbPath, res) {
   return user;
 }
 
+function reorderSuggestions(db, now = Date.now()) {
+  const lookbackStart = now - REORDER_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
+  const soldByProduct = new Map(db.prepare(`
+    SELECT si.product_id AS productId,SUM(si.quantity) AS quantity
+    FROM sale_items si JOIN sales s ON s.id=si.sale_id
+    WHERE s.sold_at>=? AND s.sold_at<=?
+    GROUP BY si.product_id
+  `).all(lookbackStart, now).map(row => [row.productId, row.quantity]));
+  const returnedByProduct = new Map(db.prepare(`
+    SELECT sri.product_id AS productId,SUM(sri.quantity) AS quantity
+    FROM sale_return_items sri JOIN sale_returns sr ON sr.id=sri.return_id
+    WHERE sr.returned_at>=? AND sr.returned_at<=?
+    GROUP BY sri.product_id
+  `).all(lookbackStart, now).map(row => [row.productId, row.quantity]));
+  const onOrderByProduct = new Map(db.prepare(`
+    SELECT poi.product_id AS productId,SUM(poi.quantity-poi.received_quantity) AS quantity
+    FROM purchase_order_items poi JOIN purchase_orders po ON po.id=poi.purchase_order_id
+    WHERE po.is_draft=0 AND po.status IN ('Ordered','Partially Received')
+      AND poi.quantity>poi.received_quantity
+    GROUP BY poi.product_id
+  `).all().map(row => [row.productId, row.quantity]));
+  const draftByProduct = new Map(db.prepare(`
+    SELECT poi.product_id AS productId,SUM(poi.quantity-poi.received_quantity) AS quantity
+    FROM purchase_order_items poi JOIN purchase_orders po ON po.id=poi.purchase_order_id
+    WHERE po.is_draft=1 AND poi.quantity>poi.received_quantity
+    GROUP BY poi.product_id
+  `).all().map(row => [row.productId, row.quantity]));
+  const latestSuppliers = new Map();
+  for (const row of db.prepare(`
+    SELECT poi.product_id AS productId,s.id AS supplierId,s.name AS supplierName,
+      s.lead_time_days AS leadTimeDays
+    FROM purchase_order_items poi
+    JOIN purchase_orders po ON po.id=poi.purchase_order_id
+    JOIN suppliers s ON s.id=po.supplier_id
+    WHERE po.is_draft=0 AND po.status<>'Cancelled'
+    ORDER BY po.ordered_at DESC
+  `).all()) {
+    if (!latestSuppliers.has(row.productId)) latestSuppliers.set(row.productId, row);
+  }
+  const recommendations = [];
+  for (const product of db.prepare(`
+    SELECT id AS productId,name,sku,stock,min_stock AS minStock,cost
+    FROM products ORDER BY name COLLATE NOCASE
+  `).all()) {
+    const soldQuantity = Math.max(0, (soldByProduct.get(product.productId) || 0) -
+      (returnedByProduct.get(product.productId) || 0));
+    const averageDailyDemand = soldQuantity / REORDER_LOOKBACK_DAYS;
+    const preferredSupplier = latestSuppliers.get(product.productId) || null;
+    const leadTimeDays = preferredSupplier
+      ? preferredSupplier.leadTimeDays
+      : DEFAULT_SUPPLIER_LEAD_TIME_DAYS;
+    const onOrderQuantity = onOrderByProduct.get(product.productId) || 0;
+    const draftQuantity = draftByProduct.get(product.productId) || 0;
+    const targetStock = Math.max(
+      product.minStock,
+      Math.ceil(averageDailyDemand * (leadTimeDays + REORDER_BUFFER_DAYS))
+    );
+    const suggestedQuantity = Math.max(0, targetStock - product.stock - onOrderQuantity - draftQuantity);
+    if (!suggestedQuantity) continue;
+    recommendations.push({
+      ...product,
+      soldLast90Days: soldQuantity,
+      averageDailyDemand: Math.round(averageDailyDemand * 100) / 100,
+      onOrderQuantity,
+      draftQuantity,
+      targetStock,
+      suggestedQuantity,
+      leadTimeDays,
+      leadTimeSource: preferredSupplier ? "Supplier setting" : "Default estimate",
+      supplierId: preferredSupplier ? preferredSupplier.supplierId : null,
+      supplierName: preferredSupplier ? preferredSupplier.supplierName : null,
+      daysOfStock: averageDailyDemand > 0
+        ? Math.floor(product.stock / averageDailyDemand)
+        : null,
+      reason: product.stock + onOrderQuantity < product.minStock
+        ? "Below minimum stock"
+        : "Demand during delivery lead time and buffer"
+    });
+  }
+  recommendations.sort((left, right) =>
+    (left.daysOfStock ?? Number.MAX_SAFE_INTEGER) - (right.daysOfStock ?? Number.MAX_SAFE_INTEGER) ||
+    right.suggestedQuantity - left.suggestedQuantity ||
+    left.name.localeCompare(right.name, "en", { sensitivity: "base" })
+  );
+  return {
+    policy: {
+      lookbackDays: REORDER_LOOKBACK_DAYS,
+      bufferDays: REORDER_BUFFER_DAYS,
+      defaultLeadTimeDays: DEFAULT_SUPPLIER_LEAD_TIME_DAYS
+    },
+    items: recommendations
+  };
+}
+
 function purchasingData(db) {
   const suppliers = db.prepare(`
     SELECT s.id,s.name,s.contact_name AS contactName,s.phone,s.email,s.address,
-      s.opening_balance AS openingBalance,s.created_at AS createdAt,
+      s.lead_time_days AS leadTimeDays,s.opening_balance AS openingBalance,s.created_at AS createdAt,
       s.opening_balance
         + COALESCE((SELECT SUM(gr.total) FROM goods_receipts gr WHERE gr.supplier_id=s.id),0)
         - COALESCE((SELECT SUM(sp.amount) FROM supplier_payments sp WHERE sp.supplier_id=s.id),0)
@@ -1117,6 +1514,7 @@ function purchasingData(db) {
   `).all();
   const orders = db.prepare(`
     SELECT po.id,po.supplier_id AS supplierId,s.name AS supplierName,po.status,
+      po.is_draft AS isDraft,po.approved_at AS approvedAt,
       po.ordered_at AS orderedAt,po.expected_at AS expectedAt,po.notes,
       COALESCE(SUM(poi.quantity*poi.unit_cost),0) AS orderedTotal,
       COALESCE(SUM(poi.received_quantity*poi.unit_cost),0) AS receivedTotal
@@ -1161,6 +1559,7 @@ function purchasingData(db) {
   return {
     suppliers,
     orders: orders.map(order => ({ ...order, items: itemsByOrder.get(order.id) || [] })),
+    reorderSuggestions: reorderSuggestions(db),
     receipts,
     payments,
     returns
@@ -1186,9 +1585,11 @@ function createSupplier(dbPath, req, res, body) {
   const phone = String(body.phone || "").trim();
   const email = String(body.email || "").trim();
   const address = String(body.address || "").trim();
+  const leadTimeDays = body.leadTimeDays == null ? DEFAULT_SUPPLIER_LEAD_TIME_DAYS : body.leadTimeDays;
   const openingBalance = body.openingBalance == null ? 0 : body.openingBalance;
   if (!name || name.length > 160 || contactName.length > 120 || phone.length > 60 ||
       email.length > 160 || address.length > 500 ||
+      !Number.isSafeInteger(leadTimeDays) || leadTimeDays < 1 || leadTimeDays > 365 ||
       !Number.isSafeInteger(openingBalance) || openingBalance < 0 || openingBalance > 100_000_000) {
     jsonResponse(res, 400, { error: "Supplier details or opening balance are invalid." });
     return;
@@ -1198,11 +1599,11 @@ function createSupplier(dbPath, req, res, body) {
   const db = openDatabase(dbPath);
   try {
     db.prepare(`
-      INSERT INTO suppliers (id,name,contact_name,phone,email,address,opening_balance,created_at)
-      VALUES (?,?,?,?,?,?,?,?)
-    `).run(id, name, contactName, phone, email, address, openingBalance, createdAt);
-    logAudit(db, user.id, "supplier.created", "supplier", id, { name, openingBalance });
-    jsonResponse(res, 201, { supplier: { id, name, contactName, phone, email, address, openingBalance, balance: openingBalance, createdAt } });
+      INSERT INTO suppliers (id,name,contact_name,phone,email,address,lead_time_days,opening_balance,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?)
+    `).run(id, name, contactName, phone, email, address, leadTimeDays, openingBalance, createdAt);
+    logAudit(db, user.id, "supplier.created", "supplier", id, { name, openingBalance, leadTimeDays });
+    jsonResponse(res, 201, { supplier: { id, name, contactName, phone, email, address, leadTimeDays, openingBalance, balance: openingBalance, createdAt } });
   } catch (error) {
     if (String(error.message).includes("UNIQUE")) {
       jsonResponse(res, 409, { error: "A supplier with that name already exists." });
@@ -1214,9 +1615,33 @@ function createSupplier(dbPath, req, res, body) {
   }
 }
 
+function updateSupplierLeadTime(dbPath, req, res, body, supplierId) {
+  const user = purchasingUser(req, dbPath, res);
+  if (!user) return;
+  const leadTimeDays = body.leadTimeDays;
+  if (!Number.isSafeInteger(leadTimeDays) || leadTimeDays < 1 || leadTimeDays > 365) {
+    jsonResponse(res, 400, { error: "Supplier lead time must be a whole number from 1 to 365 days." });
+    return;
+  }
+  const db = openDatabase(dbPath);
+  try {
+    const supplier = db.prepare("SELECT id,name FROM suppliers WHERE id=?").get(supplierId);
+    if (!supplier) {
+      jsonResponse(res, 404, { error: "Supplier was not found." });
+      return;
+    }
+    db.prepare("UPDATE suppliers SET lead_time_days=? WHERE id=?").run(leadTimeDays, supplierId);
+    logAudit(db, user.id, "supplier.lead_time_updated", "supplier", supplierId, { leadTimeDays });
+    jsonResponse(res, 200, { supplierId, leadTimeDays });
+  } finally {
+    db.close();
+  }
+}
+
 function createPurchaseOrder(dbPath, req, res, body) {
   const user = purchasingUser(req, dbPath, res);
   if (!user) return;
+  const isDraft = body.draft === true;
   const supplierId = String(body.supplierId || "");
   const notes = String(body.notes || "").trim();
   const expectedAt = body.expectedAt == null || body.expectedAt === "" ? null : body.expectedAt;
@@ -1259,19 +1684,98 @@ function createPurchaseOrder(dbPath, req, res, body) {
     }
     db.exec("BEGIN IMMEDIATE");
     db.prepare(`
-      INSERT INTO purchase_orders (id,supplier_id,status,ordered_at,expected_at,notes,created_by)
-      VALUES (?,?,'Ordered',?,?,?,?)
-    `).run(id, supplierId, orderedAt, expectedAt, notes, user.id);
+      INSERT INTO purchase_orders
+        (id,supplier_id,status,ordered_at,expected_at,notes,created_by,is_draft,approved_by,approved_at)
+      VALUES (?,?,'Ordered',?,?,?,?,?,?,?)
+    `).run(id, supplierId, orderedAt, expectedAt, notes, user.id, isDraft ? 1 : 0,
+      isDraft ? null : user.id, isDraft ? null : orderedAt);
     const insertItem = db.prepare(`
       INSERT INTO purchase_order_items (id,purchase_order_id,product_id,quantity,unit_cost)
       VALUES (?,?,?,?,?)
     `);
     for (const item of body.items) insertItem.run(randomUUID(), id, item.productId, item.quantity, item.unitCost);
-    logAudit(db, user.id, "purchase_order.created", "purchase_order", id, { supplierId, orderedTotal });
+    logAudit(db, user.id, isDraft ? "purchase_order.draft_created" : "purchase_order.created",
+      "purchase_order", id, { supplierId, orderedTotal, requiresOwnerApproval: isDraft });
     db.exec("COMMIT");
-    jsonResponse(res, 201, { id, status: "Ordered", orderedAt, orderedTotal });
+    jsonResponse(res, 201, { id, status: isDraft ? "Draft" : "Ordered", orderedAt, orderedTotal });
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch { /* No transaction may be active. */ }
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
+function approveDraftPurchaseOrder(dbPath, req, res, orderId) {
+  const user = getUser(req, dbPath);
+  if (!user) {
+    jsonResponse(res, 401, { error: "Sign in required." });
+    return;
+  }
+  if (user.role !== "owner") {
+    jsonResponse(res, 403, { error: "Only an owner can approve a reorder draft." });
+    return;
+  }
+  const db = openDatabase(dbPath);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const order = db.prepare("SELECT id,is_draft,status FROM purchase_orders WHERE id=?").get(orderId);
+    if (!order) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 404, { error: "Purchase order was not found." });
+      return;
+    }
+    if (!order.is_draft || order.status !== "Ordered") {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 409, { error: "This purchase order is not awaiting approval." });
+      return;
+    }
+    const approvedAt = Date.now();
+    db.prepare("UPDATE purchase_orders SET is_draft=0,approved_by=?,approved_at=? WHERE id=?")
+      .run(user.id, approvedAt, orderId);
+    logAudit(db, user.id, "purchase_order.reorder_approved", "purchase_order", orderId, {
+      approvedAt
+    });
+    db.exec("COMMIT");
+    jsonResponse(res, 200, { id: orderId, status: "Ordered", approvedAt });
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* The transaction may already have rolled back. */ }
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
+function discardDraftPurchaseOrder(dbPath, req, res, orderId) {
+  const user = getUser(req, dbPath);
+  if (!user) {
+    jsonResponse(res, 401, { error: "Sign in required." });
+    return;
+  }
+  if (user.role !== "owner") {
+    jsonResponse(res, 403, { error: "Only an owner can discard a reorder draft." });
+    return;
+  }
+  const db = openDatabase(dbPath);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const order = db.prepare("SELECT id,is_draft FROM purchase_orders WHERE id=?").get(orderId);
+    if (!order) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 404, { error: "Purchase order was not found." });
+      return;
+    }
+    if (!order.is_draft) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 409, { error: "Only an unapproved draft can be discarded." });
+      return;
+    }
+    db.prepare("UPDATE purchase_orders SET is_draft=0,status='Cancelled' WHERE id=?").run(orderId);
+    logAudit(db, user.id, "purchase_order.reorder_discarded", "purchase_order", orderId, {});
+    db.exec("COMMIT");
+    jsonResponse(res, 200, { id: orderId, status: "Cancelled" });
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* The transaction may already have rolled back. */ }
     throw error;
   } finally {
     db.close();
@@ -1301,8 +1805,8 @@ function receivePurchaseOrder(dbPath, req, res, body, orderId) {
   const db = openDatabase(dbPath);
   try {
     db.exec("BEGIN IMMEDIATE");
-    const order = db.prepare("SELECT id,supplier_id AS supplierId,status FROM purchase_orders WHERE id=?").get(orderId);
-    if (!order || order.status === "Cancelled" || order.status === "Received") {
+    const order = db.prepare("SELECT id,supplier_id AS supplierId,status,is_draft AS isDraft FROM purchase_orders WHERE id=?").get(orderId);
+    if (!order || order.isDraft || order.status === "Cancelled" || order.status === "Received") {
       db.exec("ROLLBACK");
       jsonResponse(res, 400, { error: "This purchase order cannot receive more stock." });
       return;
@@ -1382,7 +1886,7 @@ function createSupplierPayment(dbPath, req, res, body) {
   const reference = String(body.reference || "").trim();
   const note = String(body.note || "").trim();
   if (!supplierId || !Number.isSafeInteger(body.amount) || body.amount < 1 || body.amount > 100_000_000 ||
-      !["Cash", "Bank transfer", "Cheque", "Card", "Other"].includes(method) ||
+      !["Cash", "Bank transfer", "Cheque", "Other"].includes(method) ||
       reference.length > 120 || note.length > 500) {
     jsonResponse(res, 400, { error: "Supplier payment details are invalid." });
     return;
@@ -1615,7 +2119,7 @@ function recordSalePayment(dbPath, req, res, body, saleId) {
   const method = String(body.method || "");
   const note = String(body.note || "").trim();
   if (!Number.isSafeInteger(body.amount) || body.amount < 1 || body.amount > 100_000_000 ||
-      !["Cash", "UPI", "Card", "Other"].includes(method) || note.length > 300) {
+      !["Cash", "Bank transfer", "Other"].includes(method) || note.length > 300) {
     jsonResponse(res, 400, { error: "Payment amount, method or note is invalid." });
     return;
   }
@@ -1656,7 +2160,7 @@ function returnSaleItems(dbPath, req, res, body, saleId) {
   const reason = String(body.reason || "").trim();
   const method = String(body.method || "");
   const restock = body.restock === true;
-  if (!reason || reason.length > 300 || !["Cash", "UPI", "Card", "Other"].includes(method) ||
+  if (!reason || reason.length > 300 || !["Cash", "Bank transfer", "Other"].includes(method) ||
       !Array.isArray(body.items) || body.items.length < 1 || body.items.length > 100) {
     jsonResponse(res, 400, { error: "Return details are invalid." });
     return;
@@ -1959,7 +2463,7 @@ function createServiceInvoice(dbPath, req, res, body, jobId) {
   const note = String(body.note || "").trim();
   if (!Number.isSafeInteger(labourTotal) || labourTotal < 0 || labourTotal > 100_000_000 ||
       !Number.isSafeInteger(paymentAmount) || paymentAmount < 0 || paymentAmount > 100_000_000 ||
-      (paymentAmount > 0 && !["Cash", "UPI", "Card", "Other"].includes(method)) ||
+      (paymentAmount > 0 && !["Cash", "Bank transfer", "Other"].includes(method)) ||
       note.length > 300) {
     jsonResponse(res, 400, { error: "Final service bill amount or payment details are invalid." });
     return;
@@ -2071,7 +2575,7 @@ function recordServiceInvoicePayment(dbPath, req, res, body, invoiceId) {
   const method = String(body.method || "");
   const note = String(body.note || "").trim();
   if (!Number.isSafeInteger(body.amount) || body.amount < 1 || body.amount > 100_000_000 ||
-      !["Cash", "UPI", "Card", "Other"].includes(method) || note.length > 300) {
+      !["Cash", "Bank transfer", "Other"].includes(method) || note.length > 300) {
     jsonResponse(res, 400, { error: "Service payment amount, method or note is invalid." });
     return;
   }
@@ -2317,7 +2821,7 @@ function serviceData(db, registration, includeCosts) {
   const search = String(registration || "").trim();
   const normalized = search.toUpperCase().replace(/\s+/g, " ");
   const jobs = normalized ? db.prepare(`
-    SELECT j.id,j.customer,j.phone,j.vehicle,j.registration,j.concern,j.mechanic,j.status,
+    SELECT j.id,j.customer,j.phone,j.vehicle,j.registration,j.concern,j.mechanic,j.supervisor,j.status,
       j.estimate,j.odometer_km AS odometerKm,j.created_at AS createdAt,j.due_at AS dueAt,
       (SELECT COUNT(*) FROM job_photos p WHERE p.job_id=j.id) AS photoCount
     FROM jobs j
@@ -2325,7 +2829,7 @@ function serviceData(db, registration, includeCosts) {
       OR instr(lower(j.customer),lower(?))>0 OR instr(lower(j.phone),lower(?))>0
     ORDER BY j.created_at DESC LIMIT 200
   `).all(normalized, search, search, search) : db.prepare(`
-    SELECT j.id,j.customer,j.phone,j.vehicle,j.registration,j.concern,j.mechanic,j.status,
+    SELECT j.id,j.customer,j.phone,j.vehicle,j.registration,j.concern,j.mechanic,j.supervisor,j.status,
       j.estimate,j.odometer_km AS odometerKm,j.created_at AS createdAt,j.due_at AS dueAt,
       (SELECT COUNT(*) FROM job_photos p WHERE p.job_id=j.id) AS photoCount
     FROM jobs j ORDER BY j.created_at DESC LIMIT 100
@@ -2847,7 +3351,7 @@ function getReports(dbPath, req, res, url) {
 }
 
 async function handleRequest(req, res, options, failedLogins) {
-  const { dbPath, root } = options;
+  const { dbPath, root, backupManager } = options;
   const url = new URL(req.url, "http://localhost");
   const pathname = url.pathname;
   if (req.method === "GET" && pathname === "/api/health") {
@@ -2856,6 +3360,19 @@ async function handleRequest(req, res, options, failedLogins) {
   }
   if (req.method === "GET" && pathname === "/api/purchasing") {
     getPurchasingData(dbPath, req, res);
+    return;
+  }
+  if (req.method === "GET" && pathname === "/api/admin/backup-check") {
+    const user = getUser(req, dbPath);
+    if (!user) {
+      jsonResponse(res, 401, { error: "Sign in required." });
+      return;
+    }
+    if (user.role !== "owner") {
+      jsonResponse(res, 403, { error: "Only an owner can view backup recovery checks." });
+      return;
+    }
+    jsonResponse(res, 200, { runs: backupManager.list() });
     return;
   }
   if (req.method === "GET" && pathname === "/api/billing") {
@@ -2919,6 +3436,25 @@ async function handleRequest(req, res, options, failedLogins) {
         });
       } finally {
         db.close();
+      }
+      return;
+    }
+    if (pathname === "/api/admin/backup-check") {
+      const user = getUser(req, dbPath);
+      if (!user) {
+        jsonResponse(res, 401, { error: "Sign in required." });
+        return;
+      }
+      if (user.role !== "owner") {
+        jsonResponse(res, 403, { error: "Only an owner can run a backup recovery check." });
+        return;
+      }
+      try {
+        const result = await backupManager.run(user.id);
+        jsonResponse(res, 201, result);
+      } catch (error) {
+        console.error("Owner-triggered backup recovery test failed.", error);
+        jsonResponse(res, 500, { error: error.message });
       }
       return;
     }
@@ -2990,8 +3526,23 @@ async function handleRequest(req, res, options, failedLogins) {
       createSupplier(dbPath, req, res, body);
       return;
     }
+    const supplierLeadTime = pathname.match(/^\/api\/suppliers\/([^/]+)\/lead-time$/);
+    if (supplierLeadTime) {
+      updateSupplierLeadTime(dbPath, req, res, body, supplierLeadTime[1]);
+      return;
+    }
     if (pathname === "/api/purchase-orders") {
       createPurchaseOrder(dbPath, req, res, body);
+      return;
+    }
+    const approvalOrder = pathname.match(/^\/api\/purchase-orders\/([^/]+)\/approve$/);
+    if (approvalOrder) {
+      approveDraftPurchaseOrder(dbPath, req, res, approvalOrder[1]);
+      return;
+    }
+    const discardOrder = pathname.match(/^\/api\/purchase-orders\/([^/]+)\/discard-draft$/);
+    if (discardOrder) {
+      discardDraftPurchaseOrder(dbPath, req, res, discardOrder[1]);
       return;
     }
     const receivingOrder = pathname.match(/^\/api\/purchase-orders\/([^/]+)\/receive$/);
@@ -3103,7 +3654,7 @@ async function handleRequest(req, res, options, failedLogins) {
         GROUP BY s.id ORDER BY s.sold_at DESC LIMIT 200
       `);
       const jobs = db.prepare(`
-        SELECT id,customer,phone,vehicle,registration,concern,mechanic,status,estimate,
+        SELECT id,customer,phone,vehicle,registration,concern,mechanic,supervisor,status,estimate,
                odometer_km AS odometerKm,created_at AS createdAt,due_at AS dueAt,
                (SELECT COUNT(*) FROM job_photos p WHERE p.job_id=jobs.id) AS photoCount
         FROM jobs ORDER BY created_at DESC LIMIT 500
@@ -3131,7 +3682,7 @@ async function handleRequest(req, res, options, failedLogins) {
       const salesRows = ["owner", "cashier"].includes(user.role) ? sales.all() : [];
       const jobRows = user.role === "mechanic"
         ? db.prepare(`
-          SELECT id,customer,phone,vehicle,registration,concern,mechanic,status,estimate,
+          SELECT id,customer,phone,vehicle,registration,concern,mechanic,supervisor,status,estimate,
                  odometer_km AS odometerKm,created_at AS createdAt,due_at AS dueAt,
                  (SELECT COUNT(*) FROM job_photos p WHERE p.job_id=jobs.id) AS photoCount
           FROM jobs WHERE mechanic=? ORDER BY created_at DESC LIMIT 500
@@ -3206,25 +3757,28 @@ async function handleRequest(req, res, options, failedLogins) {
 
 export function createAppServer({
   dbPath = join(ROOT, "torquedesk.sqlite3"),
+  backupDir,
   root = ROOT,
   adminPassword,
   seedProducts = SEED_PRODUCTS
 } = {}) {
   const generatedPassword = initializeDatabase(dbPath, adminPassword, seedProducts);
+  const resolvedBackupDir = backupDir || process.env.TORQUEDESK_BACKUP_DIR || dbPath + ".backups";
+  const backupManager = createBackupManager(dbPath, resolvedBackupDir);
   const failedLogins = new Map();
   const server = createServer((req, res) => {
-    handleRequest(req, res, { dbPath, root }, failedLogins).catch(error => {
+    handleRequest(req, res, { dbPath, root, backupManager }, failedLogins).catch(error => {
       console.error("Request failed.", error);
       if (!res.headersSent) jsonResponse(res, 500, { error: "Unexpected server error." });
       else res.destroy(error);
     });
   });
-  return { server, generatedPassword };
+  return { server, generatedPassword, backupManager };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const dbPath = process.env.TORQUEDESK_DB || join(ROOT, "torquedesk.sqlite3");
-  const { server, generatedPassword } = createAppServer({ dbPath });
+  const { server, generatedPassword, backupManager } = createAppServer({ dbPath });
   if (generatedPassword) {
     console.log("One-time owner sign-in; save this password now:");
     console.log("  username: " + (process.env.TORQUEDESK_ADMIN_USERNAME || "owner"));
@@ -3232,9 +3786,23 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   const host = process.env.TORQUEDESK_HOST || (process.env.PORT ? "0.0.0.0" : "127.0.0.1");
   const port = Number(process.env.PORT || process.env.TORQUEDESK_PORT || 8000);
+  const runBackupIfDue = async () => {
+    try {
+      const latest = backupManager.list()[0];
+      if (latest && Date.now() - latest.createdAt < BACKUP_INTERVAL_MS) return;
+      await backupManager.run();
+    } catch (error) {
+      console.error("Scheduled backup recovery test failed.", error);
+    }
+  };
+  let backupTimer;
+  server.on("close", () => clearInterval(backupTimer));
   server.listen(port, host, () => {
     console.log("TorqueDesk listening at http://%s:%s", host, port);
     console.log("For multi-device use, deploy behind HTTPS; do not expose this development server directly.");
+    setTimeout(() => { void runBackupIfDue(); }, 2000).unref();
+    backupTimer = setInterval(() => { void runBackupIfDue(); }, 60 * 60 * 1000);
+    backupTimer.unref();
   });
   process.on("SIGINT", () => server.close(() => process.exit(0)));
   process.on("SIGTERM", () => server.close(() => process.exit(0)));

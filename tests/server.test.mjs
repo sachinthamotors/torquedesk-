@@ -102,6 +102,108 @@ test("tax calculations preserve inclusive, exclusive and disabled totals", () =>
     allocateReturnedAmount(159, 3, 2, 106, 1), 159);
 });
 
+test("startup migrates existing payment tables to support bank transfers without losing records", () => {
+  const legacyPath = join(temporaryDirectory, "legacy-payment-methods.sqlite3");
+  const db = new DatabaseSync(legacyPath);
+  db.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+      role TEXT NOT NULL, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO users VALUES (1,'owner','Dealer Owner','owner','test-hash',1,1);
+    CREATE TABLE suppliers (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+    INSERT INTO suppliers VALUES ('legacy-supplier','Legacy Supplier');
+    CREATE TABLE sales (
+      id TEXT PRIMARY KEY, customer TEXT NOT NULL, total INTEGER NOT NULL,
+      subtotal INTEGER NOT NULL DEFAULT 0, tax_total INTEGER NOT NULL DEFAULT 0,
+      tax_mode TEXT NOT NULL DEFAULT 'disabled', method TEXT NOT NULL CHECK(method IN ('Cash','UPI','Card')),
+      sold_at INTEGER NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id)
+    );
+    INSERT INTO sales VALUES ('legacy-sale','Customer',100,100,0,'disabled','UPI',1,1);
+    CREATE TABLE sale_ledger (
+      id TEXT PRIMARY KEY, sale_id TEXT NOT NULL REFERENCES sales(id),
+      entry_type TEXT NOT NULL, amount INTEGER NOT NULL,
+      method TEXT NOT NULL CHECK(method IN ('Cash','UPI','Card','Other')),
+      recorded_at INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
+      user_id INTEGER NOT NULL REFERENCES users(id)
+    );
+    INSERT INTO sale_ledger VALUES ('legacy-payment','legacy-sale','payment',100,'UPI',1,'old payment',1);
+    CREATE TABLE service_invoice_payments (
+      id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL REFERENCES service_invoices(id),
+      amount INTEGER NOT NULL, method TEXT NOT NULL CHECK(method IN ('Cash','UPI','Card','Other')),
+      paid_at INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', user_id INTEGER NOT NULL REFERENCES users(id)
+    );
+    CREATE TABLE sale_returns (
+      id TEXT PRIMARY KEY, sale_id TEXT NOT NULL REFERENCES sales(id), reason TEXT NOT NULL,
+      refund_method TEXT NOT NULL CHECK(refund_method IN ('Cash','UPI','Card','Other')),
+      restocked INTEGER NOT NULL, total INTEGER NOT NULL, refund_amount INTEGER NOT NULL,
+      returned_at INTEGER NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id)
+    );
+    CREATE TABLE supplier_payments (
+      id TEXT PRIMARY KEY, supplier_id TEXT NOT NULL REFERENCES suppliers(id),
+      purchase_order_id TEXT, amount INTEGER NOT NULL,
+      method TEXT NOT NULL CHECK(method IN ('Cash','Cheque','Card','Other')),
+      reference TEXT NOT NULL DEFAULT '', paid_at INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
+      created_by INTEGER NOT NULL REFERENCES users(id)
+    );
+    INSERT INTO supplier_payments VALUES
+      ('legacy-supplier-payment','legacy-supplier',NULL,100,'Card','old-card-payment',1,'old payment',1);
+  `);
+  db.close();
+
+  initializeDatabase(legacyPath, OWNER_PASSWORD, []);
+  const migrated = new DatabaseSync(legacyPath);
+  try {
+    assert.equal(migrated.prepare("SELECT method FROM sales WHERE id='legacy-sale'").get().method, "UPI");
+    assert.equal(migrated.prepare("SELECT method FROM sale_ledger WHERE id='legacy-payment'").get().method, "UPI");
+    assert.equal(migrated.prepare("SELECT method FROM supplier_payments WHERE id='legacy-supplier-payment'").get().method, "Card");
+    migrated.prepare(`
+      INSERT INTO sales (id,customer,total,subtotal,tax_total,tax_mode,method,sold_at,user_id)
+      VALUES ('new-bank-sale','Customer',100,100,0,'disabled','Bank transfer',2,1)
+    `).run();
+    migrated.prepare(`
+      INSERT INTO supplier_payments
+        (id,supplier_id,amount,method,reference,paid_at,created_by)
+      VALUES ('new-bank-supplier-payment','legacy-supplier',100,'Bank transfer','transfer-1',2,1)
+    `).run();
+    assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    migrated.close();
+  }
+});
+
+test("startup adds a supervisor field to existing job cards", () => {
+  const legacyPath = join(temporaryDirectory, "legacy-jobs.sqlite3");
+  const db = new DatabaseSync(legacyPath);
+  db.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+      role TEXT NOT NULL, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO users VALUES (1,'owner','Dealer Owner','owner','test-hash',1,1);
+    CREATE TABLE jobs (
+      id TEXT PRIMARY KEY, customer TEXT NOT NULL, phone TEXT NOT NULL, vehicle TEXT NOT NULL,
+      registration TEXT NOT NULL, concern TEXT NOT NULL, mechanic TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('Pending','In Progress','Completed')),
+      estimate INTEGER NOT NULL, created_at INTEGER NOT NULL, due_at INTEGER NOT NULL,
+      created_by INTEGER NOT NULL REFERENCES users(id)
+    );
+    INSERT INTO jobs VALUES
+      ('legacy-job','Customer','0770000000','TVS Test','WP OLD 123','Service','Mechanic','Pending',0,1,2,1);
+  `);
+  db.close();
+
+  initializeDatabase(legacyPath, OWNER_PASSWORD, []);
+  const migrated = new DatabaseSync(legacyPath);
+  try {
+    assert.equal(migrated.prepare("SELECT supervisor FROM jobs WHERE id='legacy-job'").get().supervisor, "");
+  } finally {
+    migrated.close();
+  }
+});
+
 test("server does not expose implementation source as static assets", async () => {
   const index = await fetch(baseUrl + "/");
   const source = await fetch(baseUrl + "/server.mjs");
@@ -259,6 +361,37 @@ test("sale sync is idempotent and decrements stock once", async () => {
   assert.equal(bootstrap.body.products.find(product => product.id === "p1").stock, 16);
 });
 
+test("bank transfer is accepted for new sales and obsolete UPI/card methods are rejected", async () => {
+  const product = {
+    id: "p-bank-transfer-test", name: "Bank transfer test part", sku: "TEST-BANK-TRANSFER",
+    barcode: "", category: "Other", rack: "B-99", stock: 2, minStock: 0,
+    cost: 50, price: 100, taxCode: "", taxPercent: 0
+  };
+  const created = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-bank-product-001", type: "product.create", payload: product }]
+  }, ownerToken);
+  assert.deepEqual(created.body.synced, ["event-bank-product-001"]);
+
+  const event = saleEvent("event-bank-sale-001", "sale-bank-sale-001", product.id, 1, product.price);
+  event.payload.method = "Bank transfer";
+  const sold = await request("POST", "/api/sync", { events: [event] }, ownerToken);
+  assert.deepEqual(sold.body.synced, [event.eventId]);
+  const db = new DatabaseSync(join(temporaryDirectory, "test.sqlite3"));
+  try {
+    assert.equal(db.prepare("SELECT method FROM sales WHERE id=?").get(event.payload.id).method, "Bank transfer");
+    assert.equal(db.prepare("SELECT method FROM sale_ledger WHERE sale_id=?").get(event.payload.id).method, "Bank transfer");
+  } finally {
+    db.close();
+  }
+
+  for (const method of ["UPI", "Card"]) {
+    const obsoleteEvent = saleEvent("event-obsolete-" + method.toLowerCase(), "sale-obsolete-" + method.toLowerCase(), product.id, 1, product.price);
+    obsoleteEvent.payload.method = method;
+    const rejected = await request("POST", "/api/sync", { events: [obsoleteEvent] }, ownerToken);
+    assert.match(rejected.body.rejected[0].error, /payment method is invalid/);
+  }
+});
+
 test("sale sync rejects a client price that differs from the server catalog", async () => {
   const event = saleEvent("event-price-0001", "sale-price-0001", "p1", 1, 1);
   const response = await request("POST", "/api/sync", { events: [event] }, ownerToken);
@@ -394,6 +527,7 @@ test("supervisors create jobs and assigned mechanics advance their status", asyn
     registration: "TN00ZZ0000",
     concern: "Periodic service",
     mechanic: "Mechanic One",
+    supervisor: "T.K.D.Saman Sirimanna",
     estimate: 750,
     createdAt: Date.now(),
     dueAt: Date.now() + 86400000
@@ -419,6 +553,7 @@ test("supervisors create jobs and assigned mechanics advance their status", asyn
   assert.deepEqual(advanced.body.synced, ["event-job-status-01"]);
   const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
   assert.equal(bootstrap.body.jobs[0].status, "In Progress");
+  assert.equal(bootstrap.body.jobs[0].supervisor, job.supervisor);
   assert.equal(supervisorBootstrap.body.jobs.length, 0);
 });
 
@@ -679,7 +814,7 @@ test("service billing issues stock once, invoices final charges and records paym
     password: "test-service-cashier-password"
   });
   const laterPayment = await request("POST", "/api/service/invoices/" + invoice.body.id + "/payments", {
-    amount: 800, method: "Card", note: "Balance"
+    amount: 800, method: "Bank transfer", note: "Balance"
   }, cashier.body.token);
   assert.equal(laterPayment.status, 201);
   let billing = await request("GET", "/api/billing", undefined, ownerToken);
@@ -717,7 +852,7 @@ test("billing tracks part payments, refunds, restocking and cash closing", async
   assert.equal(sale.balanceDue, 840);
 
   const firstPayment = await request("POST", "/api/sales/" + sale.id + "/payments", {
-    amount: 400, method: "Card", note: "Part payment"
+    amount: 400, method: "Bank transfer", note: "Part payment"
   }, ownerToken);
   assert.equal(firstPayment.status, 201);
   const finalPayment = await request("POST", "/api/sales/" + sale.id + "/payments", {
@@ -1063,4 +1198,138 @@ test("owner previews and imports customer vehicles without lowering mileage", as
   const afterUpdate = await request("GET", "/api/service?search=Updated%20Customer", undefined, ownerToken);
   assert.equal(afterUpdate.body.vehicles[0].customer, "Updated Customer");
   assert.equal(afterUpdate.body.vehicles[0].currentMileage, 12000);
+});
+
+test("reorder suggestions account for demand, supplier lead time and open orders, and require owner approval", async () => {
+  const saleDate = Date.now() - 24 * 60 * 60 * 1000;
+  const sale = await request("POST", "/api/sync", {
+    events: [{
+      eventId: "event-reorder-sales-p6",
+      type: "sale",
+      payload: {
+        id: "sale-reorder-p6",
+        customer: "Reorder test",
+        method: "Cash",
+        date: saleDate,
+        total: 20 * 185,
+        items: [{ productId: "p6", quantity: 20, price: 185 }]
+      }
+    }]
+  }, ownerToken);
+  assert.deepEqual(sale.body.synced, ["event-reorder-sales-p6"]);
+
+  const supplier = await request("POST", "/api/suppliers", {
+    name: "Reorder Lead Time Supplier",
+    leadTimeDays: 10
+  }, ownerToken);
+  assert.equal(supplier.status, 201);
+  assert.equal(supplier.body.supplier.leadTimeDays, 10);
+  const leadTimeUpdate = await request("POST",
+    "/api/suppliers/" + supplier.body.supplier.id + "/lead-time", { leadTimeDays: 30 }, ownerToken);
+  assert.equal(leadTimeUpdate.status, 200);
+
+  const existingOrder = await request("POST", "/api/purchase-orders", {
+    supplierId: supplier.body.supplier.id,
+    notes: "Existing open order",
+    items: [{ productId: "p6", quantity: 2, unitCost: 115 }]
+  }, ownerToken);
+  assert.equal(existingOrder.status, 201);
+  let purchasing = await request("GET", "/api/purchasing", undefined, ownerToken);
+  const suggestion = purchasing.body.reorderSuggestions.items.find(item => item.productId === "p6");
+  assert.equal(suggestion.soldLast90Days, 20);
+  assert.equal(suggestion.leadTimeDays, 30);
+  assert.equal(suggestion.onOrderQuantity, 2);
+  assert.equal(suggestion.targetStock, 10);
+  const expectedSuggestedQuantity = Math.max(0,
+    suggestion.targetStock - suggestion.stock - suggestion.onOrderQuantity - (suggestion.draftQuantity || 0));
+  assert.equal(suggestion.suggestedQuantity, expectedSuggestedQuantity);
+
+  const draft = await request("POST", "/api/purchase-orders", {
+    draft: true,
+    supplierId: supplier.body.supplier.id,
+    notes: "Suggested reorder",
+    items: [{ productId: "p6", quantity: expectedSuggestedQuantity - 2, unitCost: 115 }]
+  }, ownerToken);
+  assert.equal(draft.status, 201);
+  assert.equal(draft.body.status, "Draft");
+  purchasing = await request("GET", "/api/purchasing", undefined, ownerToken);
+  const draftOrder = purchasing.body.orders.find(order => order.id === draft.body.id);
+  assert.equal(draftOrder.isDraft, 1);
+  const remainingSuggestion = purchasing.body.reorderSuggestions.items.find(item => item.productId === "p6");
+  assert.equal(remainingSuggestion.suggestedQuantity, 2);
+  assert.equal(remainingSuggestion.draftQuantity, expectedSuggestedQuantity - 2);
+
+  const prematureReceipt = await request("POST", "/api/purchase-orders/" + draft.body.id + "/receive", {
+    items: [{ purchaseItemId: draftOrder.items[0].id, quantity: 1 }]
+  }, ownerToken);
+  assert.equal(prematureReceipt.status, 400);
+
+  const storekeeper = await request("POST", "/api/users", {
+    username: "reorder-approval-stockkeeper",
+    displayName: "Reorder Approval Stockkeeper",
+    role: "storekeeper",
+    password: "reorder-stockkeeper-password"
+  }, ownerToken);
+  assert.equal(storekeeper.status, 201);
+  const storekeeperLogin = await request("POST", "/api/login", {
+    username: "reorder-approval-stockkeeper",
+    password: "reorder-stockkeeper-password"
+  });
+  const deniedApproval = await request("POST",
+    "/api/purchase-orders/" + draft.body.id + "/approve", {}, storekeeperLogin.body.token);
+  assert.equal(deniedApproval.status, 403);
+  const deniedDiscard = await request("POST",
+    "/api/purchase-orders/" + draft.body.id + "/discard-draft", {}, storekeeperLogin.body.token);
+  assert.equal(deniedDiscard.status, 403);
+  const approval = await request("POST", "/api/purchase-orders/" + draft.body.id + "/approve", {}, ownerToken);
+  assert.equal(approval.status, 200);
+  purchasing = await request("GET", "/api/purchasing", undefined, ownerToken);
+  const approvedOrder = purchasing.body.orders.find(order => order.id === draft.body.id);
+  assert.equal(approvedOrder.isDraft, 0);
+  const suggestionAfterApproval = purchasing.body.reorderSuggestions.items.find(item => item.productId === "p6");
+  assert.equal(suggestionAfterApproval.suggestedQuantity, 2);
+  assert.equal(suggestionAfterApproval.onOrderQuantity, expectedSuggestedQuantity);
+
+  const secondDraft = await request("POST", "/api/purchase-orders", {
+    draft: true,
+    supplierId: supplier.body.supplier.id,
+    notes: "Draft to discard",
+    items: [{ productId: "p6", quantity: 2, unitCost: 115 }]
+  }, ownerToken);
+  assert.equal(secondDraft.status, 201);
+  const discard = await request("POST",
+    "/api/purchase-orders/" + secondDraft.body.id + "/discard-draft", {}, ownerToken);
+  assert.equal(discard.status, 200);
+  assert.equal(discard.body.status, "Cancelled");
+  purchasing = await request("GET", "/api/purchasing", undefined, ownerToken);
+  assert.equal(purchasing.body.reorderSuggestions.items.find(item => item.productId === "p6").suggestedQuantity, 2);
+});
+
+test("owner backup endpoint verifies a disposable restored copy without replacing the live database", async () => {
+  const unauthenticated = await request("POST", "/api/admin/backup-check", {});
+  assert.equal(unauthenticated.status, 401);
+  const check = await request("POST", "/api/admin/backup-check", {}, ownerToken);
+  assert.equal(check.status, 201);
+  assert.equal(check.body.status, "Verified");
+  assert.equal(check.body.integrityResult, "ok");
+  assert.ok(check.body.sizeBytes > 0);
+
+  const backupPath = join(temporaryDirectory, "test.sqlite3.backups", check.body.fileName);
+  const backupDb = new DatabaseSync(backupPath);
+  try {
+    assert.equal(backupDb.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+    assert.deepEqual(backupDb.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    backupDb.close();
+  }
+
+  const runs = await request("GET", "/api/admin/backup-check", undefined, ownerToken);
+  assert.equal(runs.status, 200);
+  assert.equal(runs.body.runs[0].id, check.body.id);
+  const liveDatabase = new DatabaseSync(join(temporaryDirectory, "test.sqlite3"));
+  try {
+    assert.equal(liveDatabase.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+  } finally {
+    liveDatabase.close();
+  }
 });

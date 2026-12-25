@@ -251,6 +251,21 @@ td strong { color: #343842; font-size: 10px; font-weight: 600; }
 .job-next:hover { color: var(--accent); border-color: #f4b4a5; }
 .modal-backdrop { position: fixed; z-index: 20; inset: 0; display: grid; place-items: center; padding: 18px; background: #20232c66; }
 .modal { width: min(100%, 470px); max-height: calc(100vh - 36px); overflow: auto; padding: 21px; border-radius: 11px; background: white; box-shadow: 0 16px 50px #20232c30; }
+.bank-transfer-modal { width: min(100%, 520px); }
+.bank-transfer-warning { display: grid; gap: 5px; margin-bottom: 14px; padding: 12px; border: 1px solid #edc777; border-radius: 8px; color: #805b14; background: #fff8e8; }
+.bank-transfer-warning strong { font-size: 13px; }
+.bank-transfer-warning span, .bank-transfer-note { color: #6f7480; font-size: 13px; }
+.bank-transfer-details { display: grid; gap: 0; margin: 0; padding: 4px 13px; border: 1px solid var(--line); border-radius: 8px; }
+.bank-transfer-details div { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.bank-transfer-details div:last-child { border-bottom: 0; }
+.bank-transfer-details dt { color: var(--muted); font-size: 13px; }
+.bank-transfer-details dd { margin: 0; overflow-wrap: anywhere; color: var(--ink); font-size: 14px; font-weight: 700; }
+.bank-transfer-note { margin: 12px 0 0; }
+.bank-transfer-confirm { display: flex; align-items: flex-start; gap: 10px; margin-top: 13px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); font-size: 14px; }
+.bank-transfer-confirm input { width: 18px; height: 18px; flex: 0 0 18px; margin: 1px 0 0; accent-color: var(--accent); }
+.bank-transfer-close-confirm { display: grid; gap: 8px; margin-top: 14px; padding: 12px; border: 1px solid #edc777; border-radius: 8px; background: #fff8e8; }
+.bank-transfer-close-confirm > span { color: #6f7480; font-size: 13px; }
+.bank-transfer-close-confirm > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .camera-modal { width: min(100%, 520px); }
 .barcode-camera-frame { position: relative; display: grid; place-items: center; aspect-ratio: 4 / 3; max-height: 55vh; overflow: hidden; border-radius: 8px; background: #171a22; }
 .barcode-camera-frame video { width: 100%; height: 100%; object-fit: cover; }
@@ -271,6 +286,7 @@ td strong { color: #343842; font-size: 10px; font-weight: 600; }
 .form-field input, .form-field select, .form-field textarea { width: 100%; min-height: 35px; padding: 8px 10px; border: 1px solid #e5e7eb; border-radius: 6px; outline: 0; color: #343842; background: white; font-size: 10px; }
 .form-field textarea { min-height: 66px; resize: vertical; }
 .form-help { color: #969ba5; font-size: 9px; }
+.barcode-bulk-preview { display: grid; gap: 5px; margin: 0; padding-left: 18px; color: #5e636f; font-size: 12px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 19px; }
 .toast { position: fixed; z-index: 30; right: 22px; bottom: 20px; max-width: min(90vw, 370px); padding: 11px 15px; transform: translateY(14px); border-radius: 7px; color: white; background: #272a32; box-shadow: 0 8px 22px #20232c20; font-size: 11px; opacity: 0; pointer-events: none; transition: .2s; }
 .toast.show { transform: translateY(0); opacity: 1; }
@@ -350,6 +366,7 @@ th { font-size: 12px; }
   .view-root { padding-right: 12px; padding-left: 12px; }
   .topbar { padding-right: 10px; padding-left: 10px; }
   .modal { padding: 18px; }
+  .bank-transfer-details div { grid-template-columns: 1fr; gap: 4px; }
   .modal-backdrop { padding: 10px; }
   .page-heading { flex-wrap: wrap; }
   .page-heading .button { min-height: 44px; }
@@ -373,3 +390,71 @@ th { font-size: 12px; }
   .job-tools .button { flex: 1 1 100%; }
   .product-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.pos-filter-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 13px; }
+.pos-filter-row label { display: flex; align-items: center; gap: 8px; color: #5e636f; font-size: 13px; font-weight: 600; }
+.pos-filter-row select { min-width: 170px; min-height: 42px; padding: 7px 30px 7px 10px; border: 1px solid #e5e7eb; border-radius: 7px; color: #343842; background: white; font-size: 14px; }
+.pos-result-count { color: #747986; font-size: 13px; }
+.tile-stock-ok { color: #43805f; }
+.tile-stock-low { color: #a96d13; font-weight: 700; }
+.tile-stock-out { color: #c94b43; font-weight: 700; }
+.pos-mobile-summary { display: none; }
+.sync-status:disabled { cursor: wait; opacity: .75; }
+.job-wizard-step { display: grid; grid-column: 1 / -1; grid-template-columns: 1fr 1fr; gap: 13px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.job-wizard-step[hidden] { display: none; }
+.job-wizard-progress { display: grid; grid-column: 1 / -1; gap: 4px; padding-bottom: 11px; border-bottom: 1px solid var(--line); }
+.job-wizard-progress span { color: var(--accent); font-size: 12px; font-weight: 700; letter-spacing: .7px; }
+.job-wizard-progress strong { color: var(--ink); font-size: 16px; }
+.job-wizard-actions { display: flex; grid-column: 1 / -1; align-items: center; justify-content: space-between; gap: 10px; margin-top: 5px; }
+.job-wizard-actions span { flex: 1; color: #6f7480; font-size: 13px; }
+.job-wizard-help { grid-column: 1 / -1; margin: 0; color: #6f7480; font-size: 14px; }
+.job-wizard-review { display: grid; grid-column: 1 / -1; gap: 12px; }
+.job-review-details { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0; }
+.job-review-details div { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 7px; }
+.job-review-details dt { margin-bottom: 4px; color: #747986; font-size: 12px; }
+.job-review-details dd { margin: 0; overflow-wrap: anywhere; color: var(--ink); font-size: 14px; font-weight: 600; }
+.job-review-work { padding: 10px; border: 1px solid var(--line); border-radius: 7px; }
+.job-review-work strong { font-size: 14px; }
+.job-review-work ul { display: grid; gap: 6px; margin: 8px 0 0; padding-left: 20px; color: #565b66; font-size: 14px; }
+.job-review-total { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; border-radius: 7px; color: var(--ink); background: #f7f8fa; font-size: 14px; }
+.job-review-total strong { font-size: 18px; }
+
+@media (pointer: coarse) {
+  .button, .nav-item, .close-modal, .mobile-menu, .qty-control button,
+  .job-next, .cart-payment select, .row-action, .pos-filter-row select { min-height: 44px; }
+  .qty-control button { width: 44px; }
+}
+
+@media (max-width: 760px) {
+  .demo-label { display: none; }
+  .sync-status { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pos-layout { gap: 12px; }
+  .pos-panel { padding: 13px; }
+  .pos-controls { flex-wrap: wrap; }
+  .scan-wrap { flex-basis: 100%; }
+  .scan-wrap input { min-height: 46px; font-size: 16px; }
+  .pos-filter-row { align-items: flex-end; }
+  .pos-filter-row label { flex: 1; align-items: flex-start; flex-direction: column; }
+  .pos-filter-row select { width: 100%; min-height: 46px; font-size: 16px; }
+  .product-tile { min-height: 142px; padding: 12px; }
+  .product-tile strong, .product-tile small, .tile-stock { font-size: 13px; }
+  .tile-price { font-size: 15px; }
+  .pos-has-cart .product-grid { padding-bottom: 90px; }
+  .pos-mobile-summary { position: fixed; z-index: 14; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: white; box-shadow: 0 -5px 18px #20232c18; }
+  .pos-mobile-summary div { display: grid; gap: 3px; }
+  .pos-mobile-summary span { color: #747986; font-size: 12px; }
+  .pos-mobile-summary strong { color: var(--ink); font-size: 17px; }
+  .pos-mobile-summary .button { min-height: 46px; }
+  .job-wizard-step { grid-template-columns: 1fr; gap: 12px; }
+  .job-wizard-step .form-field.full, .job-wizard-progress, .job-wizard-actions, .job-wizard-help, .job-wizard-review { grid-column: auto; }
+  .job-wizard-actions { flex-wrap: wrap; }
+  .job-wizard-actions span { flex-basis: 100%; order: -1; }
+  .job-review-details { grid-template-columns: 1fr; }
+  .form-field input, .form-field select, .form-field textarea { min-height: 46px; font-size: 16px; }
+  .form-field textarea { min-height: 90px; }
+  .button { min-height: 46px; font-size: 15px; }
+}
+
+.pos-filter-row select:focus-visible, #pos-search:focus-visible,
+.pos-mobile-summary .button:focus-visible,
+.job-wizard-actions .button:focus-visible { outline: 3px solid #ee5b3670; outline-offset: 2px; }
