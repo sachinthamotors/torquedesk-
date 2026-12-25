@@ -3230,8 +3230,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log("  username: " + (process.env.TORQUEDESK_ADMIN_USERNAME || "owner"));
     console.log("  password: " + generatedPassword);
   }
-  const host = process.env.TORQUEDESK_HOST || "127.0.0.1";
-  const port = Number(process.env.TORQUEDESK_PORT || 8000);
+  const host = process.env.TORQUEDESK_HOST || (process.env.PORT ? "0.0.0.0" : "127.0.0.1");
+  const port = Number(process.env.PORT || process.env.TORQUEDESK_PORT || 8000);
   server.listen(port, host, () => {
     console.log("TorqueDesk listening at http://%s:%s", host, port);
     console.log("For multi-device use, deploy behind HTTPS; do not expose this development server directly.");

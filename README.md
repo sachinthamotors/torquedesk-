@@ -24,6 +24,25 @@ Run the API and sync tests with:
 npm test
 ```
 
+## Deploy on Railway
+
+1. Create a Railway project from the `sachinthamotors/torquedesk-` GitHub repository and deploy the `main` branch.
+2. Use Railway's automatic Node/Railpack build detection. The start command is `npm start`; no custom build command is needed.
+3. Add a Railway Volume to the app service and set its mount path to `/data`. Set `TORQUEDESK_DB` to `/data/torquedesk.sqlite3` so the SQLite database survives redeploys.
+4. Add the environment variables below before the first deployment. Railway supplies `PORT`; the server binds to `0.0.0.0` when it is present.
+5. Generate a public Railway domain in the service's Networking settings. Set the health check path to `/`.
+6. Keep the service to one replica: SQLite on a Railway Volume is not a shared multi-replica database. A volume provides persistence, not a backup; arrange and test separate backups before using real business data.
+
+Required service variables:
+
+| Variable | Value |
+| --- | --- |
+| `TORQUEDESK_DB` | `/data/torquedesk.sqlite3` |
+| `TORQUEDESK_ADMIN_USERNAME` | `owner` (or another chosen login name) |
+| `TORQUEDESK_ADMIN_PASSWORD` | A private, randomly generated password of at least 12 characters |
+
+Do not manually set `PORT`; Railway supplies it. `TORQUEDESK_HOST` and `TORQUEDESK_PORT` are optional local overrides. Set the owner password before the first deployment: changing this variable after the database has initialized does not reset the existing account password. Enter secrets in Railway's Variables settings, not in source control or chat.
+
 The app shell is cached by a service worker when served from localhost or HTTPS. Sales, part creation, stock adjustments and stock-conflict resolutions are stored on-device until sync succeeds; sync event IDs make retrying safe. When disconnected sales disagree with server stock, the sale is retained and a stock-count conflict is created for reconciliation.
 
 Opening `index.html` directly runs the local demo mode and does not connect to the API.
