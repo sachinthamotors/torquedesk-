@@ -181,8 +181,6 @@ td strong { color: #343842; font-size: 10px; font-weight: 600; }
 .service-menu-row small { color: #9297a1; font-size: 9px; }
 .service-menu-controls { display: grid; gap: 4px; }
 .service-menu-controls input[type="number"] { width: 100%; min-height: 32px; padding: 6px; }
-.service-menu-remove { min-height: 30px; padding: 0 4px; border: 1px solid #eceef1; border-radius: 5px; color: #737985; background: #fafbfc; font-size: 9px; }
-.service-menu-remove:hover { color: var(--red); border-color: #f4d4d1; background: var(--red-bg); }
 .job-estimate-preview { padding: 11px; border: 1px solid #eceef1; border-radius: 7px; background: #fafbfc; }
 .job-estimate-heading { display: flex; justify-content: space-between; gap: 10px; color: #454a55; font-size: 11px; }
 .job-estimate-heading.full, .job-estimate-lines.full { grid-column: 1 / -1; }
@@ -434,7 +432,7 @@ th { font-size: 12px; }
 
 @media (pointer: coarse) {
   .button, .nav-item, .close-modal, .mobile-menu, .qty-control button,
-  .job-next, .cart-payment select, .row-action, .pos-filter-row select, .service-menu-remove { min-height: 44px; }
+  .job-next, .cart-payment select, .row-action, .pos-filter-row select { min-height: 44px; }
   .qty-control button { width: 44px; }
 }
 
