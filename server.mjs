@@ -30,6 +30,22 @@ const PUBLIC_FILES = new Set(["index.html", "styles.css", "app.js", "tax-rules.j
 const SEED_PRODUCTS = globalThis.TORQUEDESK_IMPORT_PRODUCTS;
 const { allocateReturnedAmount, calculateTaxLines } = globalThis.TorqueDeskTax;
 
+function getBankTransferDetails(env = process.env) {
+  const bankName = String(env.TORQUEDESK_BANK_NAME || "").trim();
+  const accountName = String(env.TORQUEDESK_BANK_ACCOUNT_NAME || "").trim();
+  const rawAccountNumber = String(env.TORQUEDESK_BANK_ACCOUNT_NUMBER || "").trim();
+  const accountNumber = rawAccountNumber.replace(/\s/g, "");
+  const branch = String(env.TORQUEDESK_BANK_BRANCH || "").trim();
+  const validAccountNumber = /^\d{8,24}$/.test(accountNumber);
+  return {
+    bankName,
+    accountName,
+    accountNumber: validAccountNumber ? accountNumber : "",
+    branch,
+    configured: Boolean(bankName && accountName && validAccountNumber && branch)
+  };
+}
+
 const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
@@ -3351,7 +3367,7 @@ function getReports(dbPath, req, res, url) {
 }
 
 async function handleRequest(req, res, options, failedLogins) {
-  const { dbPath, root, backupManager } = options;
+  const { dbPath, root, backupManager, bankTransferDetails } = options;
   const url = new URL(req.url, "http://localhost");
   const pathname = url.pathname;
   if (req.method === "GET" && pathname === "/api/health") {
@@ -3694,6 +3710,7 @@ async function handleRequest(req, res, options, failedLogins) {
       jsonResponse(res, 200, {
         user, products: productRows, sales: salesRows, jobs: jobsWithItems,
         serviceItems: serviceItemRows, taxSettings: getTaxSettings(db),
+        ...(["owner", "cashier"].includes(user.role) ? { bankTransferDetails } : {}),
         conflicts: conflictRows, serverTime: Date.now()
       });
     } finally {
@@ -3759,6 +3776,7 @@ export function createAppServer({
   dbPath = join(ROOT, "torquedesk.sqlite3"),
   backupDir,
   root = ROOT,
+  bankTransferDetails = getBankTransferDetails(),
   adminPassword,
   seedProducts = SEED_PRODUCTS
 } = {}) {
@@ -3767,7 +3785,7 @@ export function createAppServer({
   const backupManager = createBackupManager(dbPath, resolvedBackupDir);
   const failedLogins = new Map();
   const server = createServer((req, res) => {
-    handleRequest(req, res, { dbPath, root, backupManager }, failedLogins).catch(error => {
+    handleRequest(req, res, { dbPath, root, backupManager, bankTransferDetails }, failedLogins).catch(error => {
       console.error("Request failed.", error);
       if (!res.headersSent) jsonResponse(res, 500, { error: "Unexpected server error." });
       else res.destroy(error);

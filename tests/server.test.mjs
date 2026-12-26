@@ -19,7 +19,14 @@ test.before(async () => {
   temporaryDirectory = await mkdtemp(join(tmpdir(), "torquedesk-"));
   app = createAppServer({
     dbPath: join(temporaryDirectory, "test.sqlite3"),
-    adminPassword: OWNER_PASSWORD
+    adminPassword: OWNER_PASSWORD,
+    bankTransferDetails: {
+      bankName: "Test National Bank",
+      accountName: "TorqueDesk Test Account",
+      accountNumber: "123456789012",
+      branch: "Test Branch",
+      configured: true
+    }
   });
   await new Promise(resolve => app.server.listen(0, "127.0.0.1", resolve));
   baseUrl = "http://127.0.0.1:" + app.server.address().port;
@@ -85,6 +92,32 @@ function saleEvent(eventId, saleId, productId = "p1", quantity = 2, price = 520)
 test("sync is authenticated", async () => {
   const result = await request("POST", "/api/sync", { events: [saleEvent("event-unauth-01", "sale-unauth")] });
   assert.equal(result.status, 401);
+});
+
+test("bootstrap returns configured bank-transfer details to owner and cashier sessions", async () => {
+  const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
+  const expected = {
+    bankName: "Test National Bank",
+    accountName: "TorqueDesk Test Account",
+    accountNumber: "123456789012",
+    branch: "Test Branch",
+    configured: true
+  };
+  assert.deepEqual(bootstrap.body.bankTransferDetails, expected);
+
+  const cashier = await request("POST", "/api/users", {
+    username: "bank-details-cashier",
+    displayName: "Bank Details Cashier",
+    role: "cashier",
+    password: "bank-details-cashier-password"
+  }, ownerToken);
+  assert.equal(cashier.status, 201);
+  const login = await request("POST", "/api/login", {
+    username: "bank-details-cashier",
+    password: "bank-details-cashier-password"
+  });
+  const cashierBootstrap = await request("GET", "/api/bootstrap", undefined, login.body.token);
+  assert.deepEqual(cashierBootstrap.body.bankTransferDetails, expected);
 });
 
 test("tax calculations preserve inclusive, exclusive and disabled totals", () => {

@@ -12,12 +12,14 @@
     maximumFractionDigits: 0
   });
   const day = 86400000;
-  const bankTransferDetails = {
-    bankName: "CLIENT BANK NAME",
-    accountName: "CLIENT ACCOUNT NAME",
-    accountNumber: "NOT CONFIGURED",
-    branch: "CLIENT BRANCH"
+  const defaultBankTransferDetails = {
+    bankName: "",
+    accountName: "",
+    accountNumber: "",
+    branch: "",
+    configured: false
   };
+  let bankTransferDetails = Object.assign({}, defaultBankTransferDetails);
   const initialData = {
     products: Array.isArray(globalThis.TORQUEDESK_IMPORT_PRODUCTS) ? globalThis.TORQUEDESK_IMPORT_PRODUCTS : [
       { id: "p1", name: "Engine Oil 10W30", sku: "TVS-EO-10W30", barcode: "8901234500012", category: "TVS Genuine", rack: "A-01", stock: 18, minStock: 8, cost: 410, price: 520 },
@@ -177,6 +179,9 @@
   function mergeServerSnapshot(snapshot) {
     removeDemoRecords();
     const role = state.currentUser ? state.currentUser.role : "";
+    if (snapshot.bankTransferDetails && ["owner", "cashier"].includes(role)) {
+      bankTransferDetails = Object.assign({}, snapshot.bankTransferDetails);
+    }
     if (snapshot.taxSettings) state.taxSettings = snapshot.taxSettings;
     if (Array.isArray(snapshot.serviceItems)) state.data.serviceItems = snapshot.serviceItems;
     if (["owner", "cashier", "storekeeper"].includes(role)) {
@@ -1676,6 +1681,7 @@
       if (response.status === 401) {
         localStorage.removeItem("torquedesk-token");
         state.currentUser = null;
+        bankTransferDetails = Object.assign({}, defaultBankTransferDetails);
         updateSyncStatus("Session expired. Sign in again to sync.");
         return;
       }
@@ -1787,6 +1793,7 @@
     localStorage.removeItem("torquedesk-user");
     localStorage.removeItem("torquedesk-expiry");
     state.currentUser = null;
+    bankTransferDetails = Object.assign({}, defaultBankTransferDetails);
     state.users = [];
     state.purchasing = null;
     state.billing = null;
@@ -1837,6 +1844,7 @@
         localStorage.removeItem("torquedesk-user");
         localStorage.removeItem("torquedesk-expiry");
         state.currentUser = null;
+        bankTransferDetails = Object.assign({}, defaultBankTransferDetails);
         showSignIn();
         render();
         return;
@@ -2940,10 +2948,43 @@
     render();
   }
 
+  function formatBankAccountNumber(accountNumber) {
+    const digits = String(accountNumber || "").replace(/\D/g, "");
+    const groups = digits.match(/.{1,3}/g);
+    return groups ? groups.join(" ") : "";
+  }
+
+  async function copyBankAccountNumber() {
+    if (!bankTransferDetails.configured || !navigator.clipboard || !navigator.clipboard.writeText) {
+      showToast("Account number copy is unavailable. Select the number to copy it.");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(bankTransferDetails.accountNumber);
+      showToast("Bank account number copied.");
+    } catch (error) {
+      console.error("Could not copy the bank account number.", error);
+      showToast("Could not copy the account number. Select the number to copy it.");
+    }
+  }
+
   function showBankTransferDetails() {
     const root = document.getElementById("modal-root");
     const amount = Number(document.getElementById("payment-amount").value);
-    root.innerHTML = '<div class="modal-backdrop bank-transfer-backdrop"><section class="modal bank-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="bank-transfer-title" tabindex="-1"><div class="modal-heading"><div><h2 id="bank-transfer-title">Bank transfer details</h2><p>Review the account details before completing this sale.</p></div><button class="close-modal" type="button" data-action="bank-transfer-request-close" aria-label="Close bank details">×</button></div><div class="bank-transfer-warning"><strong>DEMO DETAILS — NOT FOR REAL PAYMENTS</strong><span>Replace these placeholders with the dealership’s confirmed bank details before go-live.</span></div><dl class="bank-transfer-details"><div><dt>Bank</dt><dd>' + escapeHtml(bankTransferDetails.bankName) + '</dd></div><div><dt>Account name</dt><dd>' + escapeHtml(bankTransferDetails.accountName) + '</dd></div><div><dt>Account number</dt><dd>' + escapeHtml(bankTransferDetails.accountNumber) + '</dd></div><div><dt>Branch</dt><dd>' + escapeHtml(bankTransferDetails.branch) + '</dd></div></dl><p class="bank-transfer-note">This app does not verify bank payments automatically. Check the bank account before recording money as received.</p>' + (amount > 0 ? '<label class="bank-transfer-confirm"><input id="bank-transfer-received" type="checkbox"><span>I have verified that the transfer was received.</span></label>' : "") + '<div class="bank-transfer-close-confirm is-hidden" id="bank-transfer-close-confirm"><strong>Close without completing this sale?</strong><span>Your current bill will stay open.</span><div><button class="button button-secondary" type="button" data-action="bank-transfer-keep-open">Keep details open</button><button class="button button-secondary" type="button" data-action="bank-transfer-close">Close details</button></div></div><div class="modal-actions"><button class="button button-secondary" type="button" data-action="bank-transfer-request-close">Close</button><button class="button button-primary" type="button" data-action="bank-transfer-confirm-sale">Confirm sale</button></div></section></div>';
+    const configurationMessage = bankTransferDetails.configured
+      ? '<div class="bank-transfer-warning bank-transfer-ready"><strong>Transfer to this account</strong><span>Confirm the sale only after checking that the transfer was received.</span></div>'
+      : '<div class="bank-transfer-warning"><strong>Bank details are not configured</strong><span>Ask the owner to add the bank account details in Railway Variables before accepting a transfer.</span></div>';
+    const accountNumber = bankTransferDetails.configured
+      ? formatBankAccountNumber(bankTransferDetails.accountNumber)
+      : "Not configured";
+    const confirmDisabled = bankTransferDetails.configured ? "" : " disabled aria-disabled=\"true\"";
+    root.innerHTML = '<div class="modal-backdrop bank-transfer-backdrop"><section class="modal bank-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="bank-transfer-title" tabindex="-1"><div class="modal-heading"><div><h2 id="bank-transfer-title">Bank transfer details</h2><p>Review the account details before completing this sale.</p></div><button class="close-modal" type="button" data-action="bank-transfer-request-close" aria-label="Close bank details">×</button></div>' +
+      configurationMessage + '<dl class="bank-transfer-details"><div><dt>Bank</dt><dd>' + escapeHtml(bankTransferDetails.bankName || "Not configured") + '</dd></div><div><dt>Account name</dt><dd>' + escapeHtml(bankTransferDetails.accountName || "Not configured") + '</dd></div><div><dt>Branch</dt><dd>' + escapeHtml(bankTransferDetails.branch || "Not configured") + '</dd></div></dl>' +
+      '<div class="bank-account-highlight"><div><span>ACCOUNT NUMBER</span><strong>' + escapeHtml(accountNumber) + '</strong></div><button class="button button-secondary" type="button" data-action="copy-bank-account-number"' + (bankTransferDetails.configured ? "" : " disabled") + '>Copy number</button></div>' +
+      '<p class="bank-transfer-note">This app does not verify bank payments automatically. Check the bank account before recording money as received.</p>' +
+      (amount > 0 ? '<label class="bank-transfer-confirm"><input id="bank-transfer-received" type="checkbox"><span>I have verified that the transfer was received.</span></label>' : "") +
+      '<div class="bank-transfer-close-confirm is-hidden" id="bank-transfer-close-confirm"><strong>Close without completing this sale?</strong><span>Your current bill will stay open.</span><div><button class="button button-secondary" type="button" data-action="bank-transfer-keep-open">Keep details open</button><button class="button button-secondary" type="button" data-action="bank-transfer-close">Close details</button></div></div>' +
+      '<div class="modal-actions"><button class="button button-secondary" type="button" data-action="bank-transfer-request-close">Close</button><button class="button button-primary" type="button" data-action="bank-transfer-confirm-sale"' + confirmDisabled + '>Confirm sale</button></div></section></div>';
     root.querySelector(".bank-transfer-modal").focus();
   }
 
@@ -3333,7 +3374,15 @@
       document.getElementById("modal-root").innerHTML = "";
       return;
     }
+    if (action === "copy-bank-account-number") {
+      copyBankAccountNumber();
+      return;
+    }
     if (action === "bank-transfer-confirm-sale") {
+      if (!bankTransferDetails.configured) {
+        showToast("Bank details are not configured. Ask the owner.");
+        return;
+      }
       const received = document.getElementById("bank-transfer-received");
       if (received && !received.checked) {
         showToast("Verify that the bank transfer was received before completing the sale.");

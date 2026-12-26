@@ -254,12 +254,18 @@ td strong { color: #343842; font-size: 10px; font-weight: 600; }
 .bank-transfer-modal { width: min(100%, 520px); }
 .bank-transfer-warning { display: grid; gap: 5px; margin-bottom: 14px; padding: 12px; border: 1px solid #edc777; border-radius: 8px; color: #805b14; background: #fff8e8; }
 .bank-transfer-warning strong { font-size: 13px; }
+.bank-transfer-ready { border-color: #b7dfc5; color: #286a43; background: #effaf2; }
 .bank-transfer-warning span, .bank-transfer-note { color: #6f7480; font-size: 13px; }
 .bank-transfer-details { display: grid; gap: 0; margin: 0; padding: 4px 13px; border: 1px solid var(--line); border-radius: 8px; }
 .bank-transfer-details div { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .bank-transfer-details div:last-child { border-bottom: 0; }
 .bank-transfer-details dt { color: var(--muted); font-size: 13px; }
 .bank-transfer-details dd { margin: 0; overflow-wrap: anywhere; color: var(--ink); font-size: 14px; font-weight: 700; }
+.bank-account-highlight { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 14px; border: 1px solid #dce2f0; border-radius: 9px; background: #f6f8fc; }
+.bank-account-highlight > div { display: grid; gap: 7px; min-width: 0; }
+.bank-account-highlight span { color: #71798a; font-size: 11px; font-weight: 700; letter-spacing: 1px; }
+.bank-account-highlight strong { overflow-wrap: anywhere; color: #20283a; font-family: Consolas, "Courier New", monospace; font-size: clamp(17px, 5vw, 24px); font-weight: 800; letter-spacing: 1.5px; }
+.bank-account-highlight .button { flex: 0 0 auto; }
 .bank-transfer-note { margin: 12px 0 0; }
 .bank-transfer-confirm { display: flex; align-items: flex-start; gap: 10px; margin-top: 13px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); font-size: 14px; }
 .bank-transfer-confirm input { width: 18px; height: 18px; flex: 0 0 18px; margin: 1px 0 0; accent-color: var(--accent); }
@@ -367,6 +373,7 @@ th { font-size: 12px; }
   .topbar { padding-right: 10px; padding-left: 10px; }
   .modal { padding: 18px; }
   .bank-transfer-details div { grid-template-columns: 1fr; gap: 4px; }
+  .bank-account-highlight { align-items: flex-start; flex-direction: column; }
   .modal-backdrop { padding: 10px; }
   .page-heading { flex-wrap: wrap; }
   .page-heading .button { min-height: 44px; }
