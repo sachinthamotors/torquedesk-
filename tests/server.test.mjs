@@ -618,6 +618,30 @@ test("service menu prices calculate and persist itemized job estimates", async (
   assert.equal(pricedItem.unitPrice, 2750);
   const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
   assert.equal(bootstrap.body.serviceItems.find(item => item.id === pricedItem.id).unitPrice, 2750);
+  const unpricedConcern = initialMenu.body.items.find(item => item.unitPrice == null);
+  assert.ok(unpricedConcern);
+
+  const concernOnlyJob = {
+    id: "J-unpriced-concern-01",
+    customer: "Concern-only Customer",
+    phone: "0771112222",
+    vehicle: "TVS Jupiter",
+    registration: "WP CON 1234",
+    concern: unpricedConcern.name,
+    mechanic: "Mechanic One",
+    estimate: 0,
+    estimateItems: [],
+    createdAt: Date.now(),
+    dueAt: Date.now() + 86400000
+  };
+  const concernOnlyCreated = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-unpriced-concern-01", type: "job.create", payload: concernOnlyJob }]
+  }, ownerToken);
+  assert.deepEqual(concernOnlyCreated.body.synced, ["event-unpriced-concern-01"]);
+  const concernOnlySaved = (await request("GET", "/api/bootstrap", undefined, ownerToken)).body.jobs
+    .find(item => item.id === concernOnlyJob.id);
+  assert.equal(concernOnlySaved.concern, unpricedConcern.name);
+  assert.equal(concernOnlySaved.estimate, 0);
 
   const job = {
     id: "J-priced-estimate-01",

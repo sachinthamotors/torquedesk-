@@ -2508,12 +2508,14 @@
     const items = state.data.serviceItems || [];
     const rows = items.map(function (item) {
       const priceIsSet = item.unitPrice != null;
-      return '<label class="service-menu-row"><input type="checkbox" name="serviceItem" value="' + escapeHtml(item.id) + '" data-service-item-id="' + escapeHtml(item.id) + '"' + (priceIsSet ? "" : " disabled") + '><span><strong>' + escapeHtml(item.name) + '</strong><small>' + (priceIsSet ? money(item.unitPrice) + " each" : "Set a price in Service concerns & prices before selecting") + '</small></span><input type="number" name="quantity-' + escapeHtml(item.id) + '" data-quantity-for="' + escapeHtml(item.id) + '" min="1" max="10000" step="1" value="1" aria-label="Quantity for ' + escapeHtml(item.name) + '" disabled></label>';
+      const itemId = escapeHtml(item.id);
+      const checkboxId = "service-item-" + itemId;
+      return '<div class="service-menu-row"><label class="service-menu-select" for="' + checkboxId + '"><input id="' + checkboxId + '" type="checkbox" name="serviceItem" value="' + itemId + '" data-service-item-id="' + itemId + '" data-price-set="' + priceIsSet + '"><span><strong>' + escapeHtml(item.name) + '</strong><small>' + (priceIsSet ? money(item.unitPrice) + " each" : "No price set · concern only") + '</small></span></label><div class="service-menu-controls"><input type="number" name="quantity-' + itemId + '" data-quantity-for="' + itemId + '" min="1" max="10000" step="1" value="1" aria-label="Quantity for ' + escapeHtml(item.name) + '" disabled><button type="button" class="service-menu-remove" data-service-item-remove="' + itemId + '" aria-label="Remove ' + escapeHtml(item.name) + ' from this job" hidden>Remove</button></div></div>';
     }).join("");
     return '<div class="form-field full"><span class="form-label">Common concerns / estimate items</span><div class="service-menu-list">' +
       (rows || '<div class="empty-state">No service items are available. Add them from Service concerns &amp; prices.</div>') +
-      '</div><small class="form-help">Only selected, priced items are included in the estimate. Add unpriced symptoms in the notes or set a price in the service menu.</small></div>' +
-      '<div class="form-field full job-estimate-preview"><div class="job-estimate-heading"><strong>Estimated bill</strong><strong id="job-estimate-total">' + money(0) + '</strong></div><div id="job-estimate-lines" class="job-estimate-lines">Select priced items to build the estimate.</div></div>';
+      '</div><small class="form-help">Unpriced concerns can still be added to the job, but are not included in the estimate. Set a price in Service concerns &amp; prices to include them.</small></div>' +
+      '<div class="form-field full job-estimate-preview"><div class="job-estimate-heading"><strong>Estimated bill</strong><strong id="job-estimate-total">' + money(0) + '</strong></div><div id="job-estimate-lines" class="job-estimate-lines">Select work items to build the estimate.</div></div>';
   }
 
   function updateJobEstimatePreview(form) {
@@ -2521,7 +2523,11 @@
     let total = 0;
     form.querySelectorAll('input[name="serviceItem"]:checked').forEach(function (checkbox) {
       const item = (state.data.serviceItems || []).find(function (entry) { return entry.id === checkbox.value; });
-      if (!item || item.unitPrice == null) return;
+      if (!item) return;
+      if (item.unitPrice == null) {
+        lines.push('<div class="job-estimate-line"><span>' + escapeHtml(item.name) + '</span><strong>Price not set</strong></div>');
+        return;
+      }
       const quantityInput = Array.from(form.querySelectorAll("[data-quantity-for]")).find(function (input) {
         return input.dataset.quantityFor === item.id;
       });
@@ -2534,7 +2540,7 @@
     const totalElement = form.querySelector("#job-estimate-total");
     const linesElement = form.querySelector("#job-estimate-lines");
     if (totalElement) totalElement.textContent = money(total);
-    if (linesElement) linesElement.innerHTML = lines.length ? lines.join("") : "Select priced items to build the estimate.";
+    if (linesElement) linesElement.innerHTML = lines.length ? lines.join("") : "Select work items to build the estimate.";
   }
 
   function updateJobReview(form) {
@@ -2552,6 +2558,7 @@
     const services = Array.from(form.querySelectorAll('input[name="serviceItem"]:checked')).map(function (checkbox) {
       const item = (state.data.serviceItems || []).find(function (entry) { return entry.id === checkbox.value; });
       if (!item) return "";
+      if (item.unitPrice == null) return item.name + " · Price not set; excluded from estimate";
       const quantityInput = Array.from(form.querySelectorAll("[data-quantity-for]")).find(function (input) {
         return input.dataset.quantityFor === item.id;
       });
@@ -2796,18 +2803,25 @@
       field("supervisor", "Supervisor", { value: DEFAULT_SUPERVISOR, readOnly: true }),
       serviceMenuFields(),
       field("concern", "Additional customer concern / notes", { textarea: true, full: true, required: false, maxLength: 1000, placeholder: "Add details that are not in the service menu." }),
-      '<div class="job-wizard-actions"><button type="button" class="button button-secondary" data-job-wizard-action="back">Back</button><span>Select a priced service or describe the customer concern.</span><button type="button" class="button button-primary" data-job-wizard-action="next">Review job card</button></div></fieldset>',
+      '<div class="job-wizard-actions"><button type="button" class="button button-secondary" data-job-wizard-action="back">Back</button><span>Select a concern or describe the customer’s concern.</span><button type="button" class="button button-primary" data-job-wizard-action="next">Review job card</button></div></fieldset>',
       '<fieldset class="job-wizard-step" data-job-step="3" aria-label="Step 3: Review job card" tabindex="-1" hidden disabled><div class="job-wizard-progress"><span>STEP 3 OF 3</span><strong>Review &amp; create</strong></div><p class="job-wizard-help">Check the details and estimate. Use Back if anything needs changing.</p><div id="job-wizard-review" class="job-wizard-review"></div><div class="job-wizard-actions"><button type="button" class="button button-secondary" data-job-wizard-action="back">Back to work details</button></div></fieldset>'
     ].join("");
     openModal("Create job card", "Follow three short steps to check in the vehicle and prepare its estimate.", jobFields, "Create job card", function (form) {
       const values = Object.fromEntries(form.entries());
       const selectedItems = [];
+      const selectedNames = [];
       let estimate = 0;
       for (const serviceItemId of form.getAll("serviceItem")) {
         const item = (state.data.serviceItems || []).find(function (entry) { return entry.id === serviceItemId; });
+        if (!item) {
+          showToast("A selected service concern is no longer available.");
+          return false;
+        }
+        selectedNames.push(item.name);
+        if (item.unitPrice == null) continue;
         const quantity = Number(form.get("quantity-" + serviceItemId));
-        if (!item || item.unitPrice == null || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) {
-          showToast("Choose only priced service items and valid whole-number quantities.");
+        if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) {
+          showToast("Choose valid whole-number quantities for priced service items.");
           return false;
         }
         estimate += item.unitPrice * quantity;
@@ -2823,14 +2837,14 @@
         });
       }
       const customerNotes = String(values.concern || "").trim();
-      if (!selectedItems.length && !customerNotes) {
-        showToast("Select a priced concern or enter the customer’s concern.");
+      if (!selectedNames.length && !customerNotes) {
+        showToast("Select a concern or enter the customer’s concern.");
         return false;
       }
-      const selectedNames = selectedItems.map(function (item) { return item.name; }).join(", ");
-      const concern = selectedNames && customerNotes
-        ? selectedNames + " — " + customerNotes
-        : selectedNames || customerNotes;
+      const selectedNamesText = selectedNames.join(", ");
+      const concern = selectedNames.length && customerNotes
+        ? selectedNamesText + " — " + customerNotes
+        : selectedNamesText || customerNotes;
       const job = {
         id: "J-" + Date.now().toString(36).toUpperCase() + "-" + Math.random().toString(36).slice(2, 6).toUpperCase(),
         customer: values.customer.trim(),
@@ -2920,12 +2934,25 @@
         if (currentStep === 2 &&
             !form.querySelector('input[name="serviceItem"]:checked') &&
             !String(form.elements.concern.value || "").trim()) {
-          showToast("Choose a priced service or describe the customer concern.");
+          showToast("Choose a concern or describe the customer’s concern.");
           return;
         }
         setJobStep(Math.min(3, currentStep + 1));
       }
       form.addEventListener("click", function (event) {
+        const removeServiceButton = event.target.closest("[data-service-item-remove]");
+        if (removeServiceButton) {
+          event.preventDefault();
+          const checkbox = Array.from(form.querySelectorAll('input[name="serviceItem"]')).find(function (input) {
+            return input.value === removeServiceButton.dataset.serviceItemRemove;
+          });
+          if (checkbox && checkbox.checked) {
+            checkbox.dataset.allowRemoval = "true";
+            checkbox.checked = false;
+            checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+          return;
+        }
         const button = event.target.closest("[data-job-wizard-action]");
         if (!button) return;
         event.preventDefault();
@@ -2951,10 +2978,21 @@
       form.addEventListener("change", function (event) {
         const checkbox = event.target.closest('input[name="serviceItem"]');
         if (checkbox) {
+          const allowRemoval = checkbox.dataset.allowRemoval === "true";
+          if (!checkbox.checked && checkbox.dataset.selected === "true" && !allowRemoval) {
+            checkbox.checked = true;
+            return;
+          }
+          checkbox.dataset.selected = String(checkbox.checked);
+          checkbox.dataset.allowRemoval = "";
           const quantityInput = Array.from(form.querySelectorAll("[data-quantity-for]")).find(function (input) {
             return input.dataset.quantityFor === checkbox.value;
           });
-          if (quantityInput) quantityInput.disabled = !checkbox.checked;
+          const removeButton = Array.from(form.querySelectorAll("[data-service-item-remove]")).find(function (button) {
+            return button.dataset.serviceItemRemove === checkbox.value;
+          });
+          if (quantityInput) quantityInput.disabled = !checkbox.checked || checkbox.dataset.priceSet !== "true";
+          if (removeButton) removeButton.hidden = !checkbox.checked;
         }
         updateJobEstimatePreview(form);
       });

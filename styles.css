@@ -173,12 +173,16 @@ td strong { color: #343842; font-size: 10px; font-weight: 600; }
 .job-tools { padding: 0 0 13px; border: 0; gap: 9px; }
 .job-tools .tool-select { margin-right: auto; }
 .service-menu-list, .service-price-list { display: grid; gap: 7px; max-height: 235px; overflow: auto; padding: 1px; }
-.service-menu-row { display: grid; grid-template-columns: 17px minmax(0, 1fr) 78px; align-items: center; gap: 9px; padding: 9px; border: 1px solid #eceef1; border-radius: 7px; background: white; }
-.service-menu-row input[type="checkbox"] { width: 15px; min-height: 15px; margin: 0; accent-color: #ee5b36; }
+.service-menu-row { display: grid; grid-template-columns: minmax(0, 1fr) 78px; align-items: center; gap: 9px; padding: 9px; border: 1px solid #eceef1; border-radius: 7px; background: white; }
+.service-menu-select { display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: center; gap: 9px; min-width: 0; cursor: pointer; }
+.service-menu-row input[type="checkbox"] { width: 20px; min-height: 20px; margin: 0; accent-color: #ee5b36; }
 .service-menu-row span { display: grid; gap: 3px; min-width: 0; }
 .service-menu-row strong { overflow-wrap: anywhere; color: #454a55; font-size: 10px; }
 .service-menu-row small { color: #9297a1; font-size: 9px; }
-.service-menu-row input[type="number"] { width: 100%; min-height: 32px; padding: 6px; }
+.service-menu-controls { display: grid; gap: 4px; }
+.service-menu-controls input[type="number"] { width: 100%; min-height: 32px; padding: 6px; }
+.service-menu-remove { min-height: 30px; padding: 0 4px; border: 1px solid #eceef1; border-radius: 5px; color: #737985; background: #fafbfc; font-size: 9px; }
+.service-menu-remove:hover { color: var(--red); border-color: #f4d4d1; background: var(--red-bg); }
 .job-estimate-preview { padding: 11px; border: 1px solid #eceef1; border-radius: 7px; background: #fafbfc; }
 .job-estimate-heading { display: flex; justify-content: space-between; gap: 10px; color: #454a55; font-size: 11px; }
 .job-estimate-heading.full, .job-estimate-lines.full { grid-column: 1 / -1; }
@@ -394,7 +398,7 @@ th { font-size: 12px; }
   .purchase-line > select:first-child { grid-column: 1 / -1; }
   .purchase-item-label { grid-column: 1 / -1; }
   .service-price-row { grid-template-columns: 1fr; }
-  .service-menu-row { grid-template-columns: 17px minmax(0, 1fr) 68px; }
+  .service-menu-row { grid-template-columns: minmax(0, 1fr) 72px; }
   .job-tools .button { flex: 1 1 100%; }
   .product-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -430,7 +434,7 @@ th { font-size: 12px; }
 
 @media (pointer: coarse) {
   .button, .nav-item, .close-modal, .mobile-menu, .qty-control button,
-  .job-next, .cart-payment select, .row-action, .pos-filter-row select { min-height: 44px; }
+  .job-next, .cart-payment select, .row-action, .pos-filter-row select, .service-menu-remove { min-height: 44px; }
   .qty-control button { width: 44px; }
 }
 
