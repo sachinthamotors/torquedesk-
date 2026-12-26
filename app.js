@@ -3527,6 +3527,126 @@
     }
   });
 
+  function startHolidaySnow() {
+    if (new Date().getMonth() !== 11) return;
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    canvas.className = "holiday-snow-canvas";
+    canvas.setAttribute("aria-hidden", "true");
+    document.body.appendChild(canvas);
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let width = 0;
+    let height = 0;
+    let pixelRatio = 1;
+    let particles = [];
+    let lastFrame = 0;
+    let frameId = 0;
+
+    function createParticle(y, now) {
+      return {
+        x: Math.random() * width,
+        y: y == null ? Math.random() * height : y,
+        radius: 1.2 + Math.random() * 2.2,
+        speed: 30 + Math.random() * 60,
+        drift: (Math.random() - 0.5) * 14,
+        sway: 5 + Math.random() * 20,
+        phase: Math.random() * Math.PI * 2,
+        phaseSpeed: 0.5 + Math.random() * 1.4,
+        opacity: 0.5 + Math.random() * 0.45,
+        nextGust: now + 500 + Math.random() * 3500,
+        gustEnd: 0,
+        gustSpeed: 0
+      };
+    }
+
+    function paint(timestamp) {
+      frameId = 0;
+      const now = Number.isFinite(timestamp) ? timestamp : performance.now();
+      const elapsed = lastFrame ? Math.min((now - lastFrame) / 1000, 0.05) : 0;
+      lastFrame = now;
+
+      if (!reducedMotion.matches && !document.hidden) {
+        particles.forEach(function (particle, index) {
+          if (now >= particle.nextGust) {
+            particle.gustSpeed = (Math.random() - 0.5) * 100;
+            particle.gustEnd = now + 500 + Math.random() * 1300;
+            particle.nextGust = now + 1600 + Math.random() * 4200;
+          }
+          const gust = now < particle.gustEnd ? particle.gustSpeed : 0;
+          particle.phase += particle.phaseSpeed * elapsed;
+          particle.x += (particle.drift + gust + Math.sin(particle.phase) * particle.sway) * elapsed;
+          particle.y += particle.speed * elapsed;
+          if (particle.x < -particle.radius) particle.x = width + particle.radius;
+          if (particle.x > width + particle.radius) particle.x = -particle.radius;
+          if (particle.y > height + particle.radius) {
+            particles[index] = createParticle(-Math.random() * height * 0.2 - particle.radius, now);
+          }
+        });
+      }
+
+      context.clearRect(0, 0, width, height);
+      particles.forEach(function (particle) {
+        context.globalAlpha = particle.opacity;
+        context.fillStyle = "#d7e8fb";
+        context.shadowColor = "#91aac8";
+        context.shadowBlur = particle.radius * 2;
+        context.beginPath();
+        context.arc(particle.x, particle.y, particle.radius, 0, Math.PI * 2);
+        context.fill();
+      });
+      context.globalAlpha = 1;
+      context.shadowBlur = 0;
+
+      if (!reducedMotion.matches && !document.hidden) frameId = window.requestAnimationFrame(paint);
+    }
+
+    function resize() {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(width * pixelRatio);
+      canvas.height = Math.round(height * pixelRatio);
+      context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+      const count = Math.min(130, Math.max(60, Math.round(width / 12)));
+      const now = performance.now();
+      particles = Array.from({ length: count }, function () { return createParticle(null, now); });
+      lastFrame = 0;
+      if (reducedMotion.matches || document.hidden) paint(now);
+    }
+
+    function schedule() {
+      if (!frameId && !reducedMotion.matches && !document.hidden) {
+        frameId = window.requestAnimationFrame(paint);
+      }
+    }
+
+    window.addEventListener("resize", resize);
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        if (frameId) window.cancelAnimationFrame(frameId);
+        frameId = 0;
+        lastFrame = 0;
+      } else if (reducedMotion.matches) {
+        paint(performance.now());
+      } else {
+        schedule();
+      }
+    });
+    reducedMotion.addEventListener("change", function () {
+      if (reducedMotion.matches) {
+        if (frameId) window.cancelAnimationFrame(frameId);
+        frameId = 0;
+        paint(performance.now());
+      } else {
+        schedule();
+      }
+    });
+    resize();
+    schedule();
+  }
+
   document.addEventListener("input", function (event) {
     if (event.target.id === "inventory-search") {
       const cursor = event.target.selectionStart;
@@ -3588,7 +3708,7 @@
     }
   });
 
-  if (new Date().getMonth() === 11) document.body.classList.add("holiday-snow");
+  startHolidaySnow();
   render();
   window.addEventListener("online", syncOutbox);
   window.addEventListener("offline", updateSyncStatus);

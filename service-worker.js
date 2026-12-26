@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE_NAME = "torquedesk-shell-v30";
+const CACHE_NAME = "torquedesk-shell-v31";
 const APP_SHELL = ["/", "/index.html", "/styles.css", "/inventory-data.js", "/tax-rules.js", "/barcode-detector-ponyfill.js", "/zxing_reader.wasm", "/app.js", "/manifest.json"];
 
 self.addEventListener("install", function (event) {
