@@ -1870,10 +1870,11 @@
     state.toastTimer = setTimeout(function () { toast.classList.remove("show"); }, 2600);
   }
 
-  function openModal(title, description, fields, submitLabel, onSubmit) {
+  function openModal(title, description, fields, submitLabel, onSubmit, options) {
     stopBarcodeScanner();
     const root = document.getElementById("modal-root");
-    root.innerHTML = '<div class="modal-backdrop" data-action="close-modal"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-heading"><div><h2 id="modal-title">' + title + '</h2><p>' + description + '</p></div><button class="close-modal" data-action="close-modal" aria-label="Close dialog">×</button></div><form id="modal-form"><div class="form-grid">' + fields + '</div><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">' + submitLabel + '</button></div></form></section></div>';
+    const backdropAction = options && options.closeOnBackdrop === false ? "" : ' data-action="close-modal"';
+    root.innerHTML = '<div class="modal-backdrop"' + backdropAction + '><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-heading"><div><h2 id="modal-title">' + title + '</h2><p>' + description + '</p></div><button class="close-modal" data-action="close-modal" aria-label="Close dialog">×</button></div><form id="modal-form"><div class="form-grid">' + fields + '</div><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">' + submitLabel + '</button></div></form></section></div>';
     const modal = root.querySelector(".modal");
     modal.addEventListener("click", function (event) {
       const actionTarget = event.target.closest("[data-action]");
@@ -2867,7 +2868,7 @@
       render();
       showToast("Job card created with an estimated bill of " + money(estimate) + ".");
       syncOutbox();
-    });
+    }, { closeOnBackdrop: false });
     const form = document.getElementById("modal-form");
     if (form) {
       const steps = Array.from(form.querySelectorAll("[data-job-step]"));
