@@ -19,6 +19,40 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--canvas); color: var(--ink); font-size: 14px; }
+body.holiday-snow::before, body.holiday-snow::after {
+  position: fixed;
+  z-index: 19;
+  inset: 0;
+  content: "";
+  pointer-events: none;
+  background-repeat: repeat;
+}
+body.holiday-snow::before {
+  opacity: .65;
+  background-image:
+    radial-gradient(2px 2px at 24px 36px, #c8d7e8 98%, transparent),
+    radial-gradient(2px 2px at 78px 112px, #c8d7e8 98%, transparent),
+    radial-gradient(1.5px 1.5px at 143px 68px, #b7c9df 98%, transparent),
+    radial-gradient(2px 2px at 180px 154px, #c8d7e8 98%, transparent),
+    radial-gradient(1.5px 1.5px at 112px 184px, #b7c9df 98%, transparent);
+  background-size: 210px 210px;
+  animation: torquedesk-snow-near 16s linear infinite;
+}
+body.holiday-snow::after {
+  opacity: .45;
+  background-image:
+    radial-gradient(1.5px 1.5px at 38px 76px, #b7c9df 98%, transparent),
+    radial-gradient(1.5px 1.5px at 120px 22px, #c8d7e8 98%, transparent),
+    radial-gradient(2px 2px at 194px 130px, #c8d7e8 98%, transparent),
+    radial-gradient(1.5px 1.5px at 252px 204px, #b7c9df 98%, transparent);
+  background-size: 290px 290px;
+  animation: torquedesk-snow-far 24s linear infinite;
+}
+@keyframes torquedesk-snow-near { to { background-position: 0 210px; } }
+@keyframes torquedesk-snow-far { to { background-position: 0 290px; } }
+@media (prefers-reduced-motion: reduce) {
+  body.holiday-snow::before, body.holiday-snow::after { display: none; }
+}
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
 .app-shell { min-height: 100vh; display: flex; }
@@ -414,6 +448,7 @@ th { font-size: 12px; }
 .job-wizard-progress strong { color: var(--ink); font-size: 16px; }
 .job-wizard-actions { display: flex; grid-column: 1 / -1; align-items: center; justify-content: space-between; gap: 10px; margin-top: 5px; }
 .job-wizard-actions span { flex: 1; color: #6f7480; font-size: 13px; }
+.job-wizard-actions .job-wizard-error { color: #c94b43; font-weight: 700; }
 .job-wizard-help { grid-column: 1 / -1; margin: 0; color: #6f7480; font-size: 14px; }
 .job-wizard-review { display: grid; grid-column: 1 / -1; gap: 12px; }
 .job-review-details { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0; }

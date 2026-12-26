@@ -1167,6 +1167,10 @@ function applyJobCreateEvent(db, event, user) {
       throw new Error("Job card " + key + " is invalid.");
     }
   }
+  const normalizedPhone = job.phone.trim().replace(/[\s().-]/g, "");
+  if (!/^\+?\d{7,15}$/.test(normalizedPhone)) {
+    throw new Error("Job card phone number is invalid.");
+  }
   const estimateItems = job.estimateItems == null ? [] : job.estimateItems;
   if (!Array.isArray(estimateItems) || estimateItems.length > 20) {
     throw new Error("Job estimate items are invalid.");

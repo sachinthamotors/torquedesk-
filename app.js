@@ -2789,8 +2789,8 @@
       field("phone", "Phone number", { type: "tel" }),
       field("vehicle", "Vehicle make & model"),
       field("registration", "Registration number"),
-      field("odometerKm", "Current odometer (km)", { type: "number", min: 0, step: 1, value: 0 }),
-      '<div class="job-wizard-actions"><span>Enter the customer and vehicle details to continue.</span><button type="button" class="button button-primary" data-job-wizard-action="next">Continue</button></div></fieldset>',
+      field("odometerKm", "Current odometer (km)", { type: "number", min: 0, max: 2000000, step: 1, value: 0 }),
+      '<div class="job-wizard-actions"><span id="job-customer-validation" role="status" aria-live="polite">Enter the customer and vehicle details to continue.</span><button type="button" class="button button-primary" data-job-wizard-action="next">Continue</button></div></fieldset>',
       '<fieldset class="job-wizard-step" data-job-step="2" aria-label="Step 2: Work details" tabindex="-1" hidden disabled><div class="job-wizard-progress"><span>STEP 2 OF 3</span><strong>Mechanic &amp; work</strong></div>',
       field("mechanic", "Assign mechanic", { options: mechanics }),
       field("supervisor", "Supervisor", { value: DEFAULT_SUPERVISOR, readOnly: true }),
@@ -2860,6 +2860,44 @@
       const submitButton = form.querySelector('button[type="submit"]');
       let currentStep = 1;
       if (submitButton) submitButton.classList.add("is-hidden");
+      function validateCustomerVehicleStep() {
+        const errors = [];
+        const fields = [
+          ["customer", "Enter the customer name."],
+          ["vehicle", "Enter the vehicle make and model."],
+          ["registration", "Enter the vehicle registration number."]
+        ];
+        fields.forEach(function (entry) {
+          const input = form.elements[entry[0]];
+          const message = String(input.value || "").trim() ? "" : entry[1];
+          input.setCustomValidity(message);
+          if (message) errors.push(message);
+        });
+        const phoneInput = form.elements.phone;
+        const normalizedPhone = String(phoneInput.value || "").trim().replace(/[\s().-]/g, "");
+        const phoneMessage = /^\+?\d{7,15}$/.test(normalizedPhone)
+          ? ""
+          : "Enter a valid phone number with 7 to 15 digits.";
+        phoneInput.setCustomValidity(phoneMessage);
+        if (phoneMessage) errors.push(phoneMessage);
+
+        const odometerInput = form.elements.odometerKm;
+        const odometerText = String(odometerInput.value || "").trim();
+        const odometer = Number(odometerText);
+        const odometerMessage = odometerText && Number.isSafeInteger(odometer) &&
+          odometer >= 0 && odometer <= 2000000
+          ? ""
+          : "Enter an odometer reading from 0 to 2,000,000 km.";
+        odometerInput.setCustomValidity(odometerMessage);
+        if (odometerMessage) errors.push(odometerMessage);
+
+        const message = form.querySelector("#job-customer-validation");
+        if (message) {
+          message.textContent = errors[0] || "Details look good. Continue to assign work.";
+          message.classList.toggle("job-wizard-error", errors.length > 0);
+        }
+        return errors.length === 0;
+      }
       function setJobStep(stepNumber) {
         currentStep = stepNumber;
         steps.forEach(function (step, index) {
@@ -2874,6 +2912,10 @@
         (firstControl || activeStep).focus();
       }
       function advanceJobStep() {
+        if (currentStep === 1 && !validateCustomerVehicleStep()) {
+          form.reportValidity();
+          return;
+        }
         if (!form.reportValidity()) return;
         if (currentStep === 2 &&
             !form.querySelector('input[name="serviceItem"]:checked') &&
@@ -2897,6 +2939,13 @@
           advanceJobStep();
           return;
         }
+        if (!validateCustomerVehicleStep()) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          setJobStep(1);
+          form.reportValidity();
+          return;
+        }
         steps.forEach(function (step) { step.disabled = false; });
       }, true);
       form.addEventListener("change", function (event) {
@@ -2909,7 +2958,17 @@
         }
         updateJobEstimatePreview(form);
       });
-      form.addEventListener("input", function () { updateJobEstimatePreview(form); });
+      form.addEventListener("input", function (event) {
+        if (currentStep === 1 && event.target.closest('[data-job-step="1"]')) {
+          event.target.setCustomValidity("");
+          const message = form.querySelector("#job-customer-validation");
+          if (message && message.classList.contains("job-wizard-error")) {
+            message.textContent = "Enter the customer and vehicle details to continue.";
+            message.classList.remove("job-wizard-error");
+          }
+        }
+        updateJobEstimatePreview(form);
+      });
     }
   }
 
@@ -3529,6 +3588,7 @@
     }
   });
 
+  if (new Date().getMonth() === 11) document.body.classList.add("holiday-snow");
   render();
   window.addEventListener("online", syncOutbox);
   window.addEventListener("offline", updateSyncStatus);

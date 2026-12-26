@@ -565,6 +565,16 @@ test("supervisors create jobs and assigned mechanics advance their status", asyn
     createdAt: Date.now(),
     dueAt: Date.now() + 86400000
   };
+  const invalidPhone = await request("POST", "/api/sync", {
+    events: [{
+      eventId: "event-job-create-invalid-phone",
+      type: "job.create",
+      payload: { ...job, id: "J-invalid-phone", phone: "call-me" }
+    }]
+  }, supervisor.body.token);
+  assert.equal(invalidPhone.body.rejected.length, 1);
+  assert.match(invalidPhone.body.rejected[0].error, /phone number is invalid/);
+
   const created = await request("POST", "/api/sync", {
     events: [{ eventId: "event-job-create-01", type: "job.create", payload: job }]
   }, supervisor.body.token);
