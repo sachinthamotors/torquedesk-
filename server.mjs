@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { DatabaseSync, backup as backupDatabase } from "node:sqlite";
+import "dotenv/config";
 import {
   createHash,
   pbkdf2Sync,
@@ -15,6 +16,7 @@ import { extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import "./inventory-data.js";
 import "./tax-rules.js";
+import { startWhatsAppReminderSchedule } from "./whatsapp-reminders.mjs";
 
 const ROOT = fileURLToPath(new URL(".", import.meta.url));
 const PASSWORD_ROUNDS = 310_000;
@@ -276,7 +278,9 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       due_at INTEGER NOT NULL,
       created_by INTEGER NOT NULL REFERENCES users(id),
       odometer_km INTEGER NOT NULL DEFAULT 0 CHECK(odometer_km >= 0),
-      completed_at INTEGER
+      completed_at INTEGER,
+      deleted_at INTEGER,
+      deleted_by INTEGER REFERENCES users(id)
     );
     CREATE TABLE IF NOT EXISTS service_catalog (
       id TEXT PRIMARY KEY,
@@ -379,6 +383,10 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       created_at INTEGER NOT NULL,
       completed_at INTEGER,
       created_by INTEGER NOT NULL REFERENCES users(id),
+      reminder_sent INTEGER NOT NULL DEFAULT 0 CHECK(reminder_sent IN (0,1)),
+      whatsapp_sent_at INTEGER,
+      whatsapp_message_id TEXT,
+      whatsapp_last_error TEXT,
       CHECK(due_at IS NOT NULL OR due_mileage IS NOT NULL)
     );
     CREATE TABLE IF NOT EXISTS job_photos (
@@ -525,6 +533,13 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       created_at INTEGER NOT NULL,
       user_id INTEGER NOT NULL REFERENCES users(id)
     );
+    CREATE TABLE IF NOT EXISTS grn_order_queue (
+      product_id TEXT PRIMARY KEY REFERENCES products(id),
+      quantity INTEGER CHECK(quantity IS NULL OR quantity BETWEEN 1 AND 100000),
+      added_at INTEGER NOT NULL,
+      added_by INTEGER NOT NULL REFERENCES users(id),
+      updated_at INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS purchase_orders_supplier_date ON purchase_orders(supplier_id,ordered_at);
     CREATE INDEX IF NOT EXISTS goods_receipts_supplier_date ON goods_receipts(supplier_id,received_at);
     CREATE INDEX IF NOT EXISTS supplier_payments_supplier_date ON supplier_payments(supplier_id,paid_at);
@@ -562,6 +577,7 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       details TEXT NOT NULL,
       created_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS audit_log_created_at ON audit_log(created_at DESC);
     CREATE TABLE IF NOT EXISTS backup_runs (
       id TEXT PRIMARY KEY,
       status TEXT NOT NULL CHECK(status IN ('Verified','Failed')),
@@ -641,6 +657,21 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
     db.exec("ALTER TABLE jobs ADD COLUMN completed_at INTEGER");
     db.exec("UPDATE jobs SET completed_at=created_at WHERE status='Completed'");
   }
+  if (!jobColumns.has("deleted_at")) db.exec("ALTER TABLE jobs ADD COLUMN deleted_at INTEGER");
+  if (!jobColumns.has("deleted_by")) db.exec("ALTER TABLE jobs ADD COLUMN deleted_by INTEGER REFERENCES users(id)");
+  const reminderColumns = new Set(db.prepare("PRAGMA table_info(service_reminders)").all().map(column => column.name));
+  if (!reminderColumns.has("reminder_sent")) {
+    db.exec("ALTER TABLE service_reminders ADD COLUMN reminder_sent INTEGER NOT NULL DEFAULT 0 CHECK(reminder_sent IN (0,1))");
+  }
+  if (!reminderColumns.has("whatsapp_sent_at")) db.exec("ALTER TABLE service_reminders ADD COLUMN whatsapp_sent_at INTEGER");
+  if (!reminderColumns.has("whatsapp_message_id")) db.exec("ALTER TABLE service_reminders ADD COLUMN whatsapp_message_id TEXT");
+  if (!reminderColumns.has("whatsapp_last_error")) db.exec("ALTER TABLE service_reminders ADD COLUMN whatsapp_last_error TEXT");
+  db.exec("CREATE INDEX IF NOT EXISTS service_reminders_whatsapp_due ON service_reminders(status,consent,reminder_sent,due_at)");
+  db.exec(`
+    UPDATE jobs SET status='In Progress',completed_at=NULL
+    WHERE status='Completed' AND deleted_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM service_invoices WHERE service_invoices.job_id=jobs.id)
+  `);
   db.exec("CREATE INDEX IF NOT EXISTS jobs_completed_date ON jobs(completed_at)");
   db.exec(`
     INSERT OR IGNORE INTO vehicles (registration,customer,phone,make_model,current_mileage,updated_at)
@@ -915,11 +946,52 @@ function getUser(req, dbPath) {
   }
 }
 
-function logAudit(db, userId, action, entity, entityId, details) {
+function logAudit(db, userId, action, entity, entityId, details, createdAt = Date.now()) {
   db.prepare(`
     INSERT INTO audit_log (user_id,action,entity,entity_id,details,created_at)
     VALUES (?,?,?,?,?,?)
-  `).run(userId, action, entity, entityId, JSON.stringify(details), Date.now());
+  `).run(userId, action, entity, entityId, JSON.stringify(details), createdAt);
+}
+
+function getAuditLog(dbPath, req, res, url) {
+  const user = getUser(req, dbPath);
+  if (!user) {
+    jsonResponse(res, 401, { error: "Sign in required." });
+    return;
+  }
+  if (user.role !== "owner") {
+    jsonResponse(res, 403, { error: "Only an owner can view the audit log." });
+    return;
+  }
+  const search = String(url.searchParams.get("search") || "").trim().slice(0, 100);
+  const from = String(url.searchParams.get("from") || "");
+  const to = String(url.searchParams.get("to") || "");
+  const validDate = value => !value || (/^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    Number.isFinite(Date.parse(value + "T00:00:00Z")) &&
+    new Date(Date.parse(value + "T00:00:00Z")).toISOString().slice(0, 10) === value);
+  if (!validDate(from) || !validDate(to) || (from && to && from > to)) {
+    jsonResponse(res, 400, { error: "Choose a valid audit-log date range." });
+    return;
+  }
+  const start = from ? colomboDayBounds(from).start : 0;
+  const end = to ? colomboDayBounds(to).end : Number.MAX_SAFE_INTEGER;
+  const db = openDatabase(dbPath);
+  try {
+    const records = db.prepare(`
+      SELECT a.id,a.action,a.entity,a.entity_id AS entityId,a.details,
+        a.created_at AS createdAt,u.display_name AS actorName,u.username AS actorUsername,u.role AS actorRole
+      FROM audit_log a JOIN users u ON u.id=a.user_id
+      WHERE a.created_at>=? AND a.created_at<?
+        AND (?='' OR instr(lower(a.action),lower(?))>0 OR instr(lower(a.entity),lower(?))>0
+          OR instr(lower(a.entity_id),lower(?))>0 OR instr(lower(u.display_name),lower(?))>0
+          OR instr(lower(u.username),lower(?))>0 OR instr(lower(a.details),lower(?))>0)
+      ORDER BY a.id DESC LIMIT 250
+    `).all(start, end, search, search, search, search, search, search, search)
+      .map(record => ({ ...record, details: JSON.parse(record.details) }));
+    jsonResponse(res, 200, { records, limit: 250 });
+  } finally {
+    db.close();
+  }
 }
 
 function saveTaxSettings(dbPath, req, res, body) {
@@ -1232,21 +1304,49 @@ function applyJobStatusEvent(db, event, user) {
   const { eventId, alreadyProcessed } = validateEventId(db, event);
   if (alreadyProcessed) return { eventId, conflicts: [] };
   const payload = event.payload;
-  if (!payload || typeof payload.id !== "string" || !["In Progress", "Completed"].includes(payload.status)) {
+  if (!payload || typeof payload.id !== "string" || payload.status !== "In Progress") {
     throw new Error("Job status update is invalid.");
   }
-  const job = db.prepare("SELECT mechanic,status FROM jobs WHERE id=?").get(payload.id);
+  const job = db.prepare("SELECT mechanic,status,deleted_at AS deletedAt FROM jobs WHERE id=?").get(payload.id);
   if (!job) throw new Error("Job card was not found on the server.");
+  if (job.deletedAt != null) throw new Error("Deleted job cards cannot be changed.");
+  if (job.status === "Completed" || db.prepare("SELECT 1 FROM service_invoices WHERE job_id=?").get(payload.id)) {
+    throw new Error("A job is completed only when its final bill is created.");
+  }
   if (user.role === "mechanic" && job.mechanic.toLowerCase() !== user.displayName.toLowerCase()) {
     throw new Error("Mechanics can update only their assigned jobs.");
   }
-  const rank = { Pending: 0, "In Progress": 1, Completed: 2 };
-  if (rank[payload.status] > rank[job.status] + 1) throw new Error("Job status cannot skip a workflow step.");
   recordEvent(db, eventId, event.type, user);
-  if (rank[payload.status] > rank[job.status]) {
-    db.prepare("UPDATE jobs SET status=?,completed_at=? WHERE id=?")
-      .run(payload.status, payload.status === "Completed" ? Date.now() : null, payload.id);
-    logAudit(db, user.id, "job.status_changed", "job", payload.id, { status: payload.status });
+  if (job.status !== "In Progress") {
+    db.prepare("UPDATE jobs SET status='In Progress',completed_at=NULL WHERE id=?").run(payload.id);
+    logAudit(db, user.id, "job.status_changed", "job", payload.id, {
+      previousStatus: job.status, status: "In Progress"
+    });
+  }
+  return { eventId, conflicts: [] };
+}
+
+function applyJobMechanicEvent(db, event, user) {
+  const { eventId, alreadyProcessed } = validateEventId(db, event);
+  if (alreadyProcessed) return { eventId, conflicts: [] };
+  const payload = event.payload;
+  if (!payload || typeof payload.id !== "string" || !payload.id.trim() ||
+      typeof payload.mechanic !== "string" || !payload.mechanic.trim() || payload.mechanic.length > 500) {
+    throw new Error("Job mechanic assignment is invalid.");
+  }
+  const job = db.prepare("SELECT mechanic,status,deleted_at AS deletedAt FROM jobs WHERE id=?").get(payload.id);
+  if (!job) throw new Error("Job card was not found on the server.");
+  if (job.deletedAt != null) throw new Error("Deleted job cards cannot be changed.");
+  if (job.status === "Completed" || db.prepare("SELECT 1 FROM service_invoices WHERE job_id=?").get(payload.id)) {
+    throw new Error("Mechanic assignment cannot be changed after the job is completed or invoiced.");
+  }
+  const mechanic = payload.mechanic.trim();
+  recordEvent(db, eventId, event.type, user);
+  if (mechanic !== job.mechanic) {
+    db.prepare("UPDATE jobs SET mechanic=? WHERE id=?").run(mechanic, payload.id);
+    logAudit(db, user.id, "job.mechanic_changed", "job", payload.id, {
+      previousMechanic: job.mechanic, mechanic
+    });
   }
   return { eventId, conflicts: [] };
 }
@@ -1260,6 +1360,7 @@ function applySyncEvent(db, event, user) {
   if (event.type === "stock.adjust") return applyStockAdjustmentEvent(db, event, user);
   if (event.type === "stock.conflict.resolve") return applyConflictResolutionEvent(db, event, user);
   if (event.type === "job.create") return applyJobCreateEvent(db, event, user);
+  if (event.type === "job.mechanic") return applyJobMechanicEvent(db, event, user);
   return applyJobStatusEvent(db, event, user);
 }
 
@@ -1272,6 +1373,7 @@ function canSyncEvent(role, event) {
     "stock.adjust": ["owner", "storekeeper"],
     "stock.conflict.resolve": ["owner", "storekeeper"],
     "job.create": ["owner", "supervisor"],
+    "job.mechanic": ["owner", "supervisor"],
     "job.status": ["owner", "supervisor", "mechanic"]
   };
   return Boolean(event && permissions[event.type]?.includes(role));
@@ -1576,14 +1678,83 @@ function purchasingData(db) {
     FROM supplier_returns sr JOIN suppliers s ON s.id=sr.supplier_id
     ORDER BY sr.returned_at DESC LIMIT 100
   `).all();
+  const lowStockProducts = db.prepare(`
+    SELECT id AS productId,name,sku,stock,cost
+    FROM products WHERE stock<=5
+    ORDER BY stock,name COLLATE NOCASE
+  `).all();
+  const grnQueue = db.prepare(`
+    SELECT p.id AS productId,p.name,p.sku,p.stock,q.added_at AS addedAt
+    FROM grn_order_queue q JOIN products p ON p.id=q.product_id
+    ORDER BY q.added_at,q.product_id
+  `).all();
   return {
     suppliers,
     orders: orders.map(order => ({ ...order, items: itemsByOrder.get(order.id) || [] })),
     reorderSuggestions: reorderSuggestions(db),
+    lowStockProducts,
+    grnQueue,
     receipts,
     payments,
     returns
   };
+}
+
+function addLowStockToGrnQueue(dbPath, req, res, body) {
+  const user = purchasingUser(req, dbPath, res);
+  if (!user) return;
+  const productId = String(body.productId || "");
+  if (!productId || productId.length > 100) {
+    jsonResponse(res, 400, { error: "Select a valid inventory part." });
+    return;
+  }
+  const db = openDatabase(dbPath);
+  try {
+    const product = db.prepare("SELECT id,name,sku,stock FROM products WHERE id=?").get(productId);
+    if (!product) {
+      jsonResponse(res, 404, { error: "Inventory part was not found." });
+      return;
+    }
+    if (product.stock > 5) {
+      jsonResponse(res, 409, { error: "This part is no longer at or below the 5-unit reorder threshold." });
+      return;
+    }
+    const now = Date.now();
+    const inserted = db.prepare(`
+      INSERT INTO grn_order_queue (product_id,quantity,added_at,added_by,updated_at)
+      VALUES (?,NULL,?,?,?) ON CONFLICT(product_id) DO NOTHING
+    `).run(productId, now, user.id, now);
+    if (inserted.changes) {
+      logAudit(db, user.id, "grn_queue.item_added", "product", productId, {
+        sku: product.sku, stock: product.stock
+      }, now);
+    }
+    const queueItem = db.prepare(`
+      SELECT product_id AS productId,added_at AS addedAt
+      FROM grn_order_queue WHERE product_id=?
+    `).get(productId);
+    jsonResponse(res, inserted.changes ? 201 : 200, { ...product, ...queueItem, added: Boolean(inserted.changes) });
+  } finally {
+    db.close();
+  }
+}
+
+function removeGrnQueueItem(dbPath, req, res, productId) {
+  const user = purchasingUser(req, dbPath, res);
+  if (!user) return;
+  const db = openDatabase(dbPath);
+  try {
+    const queued = db.prepare("SELECT product_id FROM grn_order_queue WHERE product_id=?").get(productId);
+    if (!queued) {
+      jsonResponse(res, 404, { error: "Part was not found in the client order list." });
+      return;
+    }
+    db.prepare("DELETE FROM grn_order_queue WHERE product_id=?").run(productId);
+    logAudit(db, user.id, "grn_queue.item_removed", "product", productId, {});
+    jsonResponse(res, 200, { productId, removed: true });
+  } finally {
+    db.close();
+  }
 }
 
 function getPurchasingData(dbPath, req, res) {
@@ -2362,6 +2533,169 @@ function serviceUser(req, dbPath, res) {
   return user;
 }
 
+function updateServiceJob(dbPath, req, res, body, jobId) {
+  const user = serviceUser(req, dbPath, res);
+  if (!user) return;
+  const textFields = {
+    customer: 500,
+    phone: 100,
+    vehicle: 500,
+    registration: 100,
+    concern: 4000,
+    mechanic: 500,
+    supervisor: 500
+  };
+  for (const [key, maxLength] of Object.entries(textFields)) {
+    if (typeof body[key] !== "string" || !body[key].trim() || body[key].length > maxLength) {
+      jsonResponse(res, 400, { error: "Job card " + key + " is invalid." });
+      return;
+    }
+  }
+  const phone = body.phone.trim().replace(/[\s().-]/g, "");
+  if (!/^\+?\d{7,15}$/.test(phone)) {
+    jsonResponse(res, 400, { error: "Job card phone number is invalid." });
+    return;
+  }
+  if (!Number.isSafeInteger(body.odometerKm) || body.odometerKm < 0 || body.odometerKm > 2_000_000 ||
+      !Number.isSafeInteger(body.dueAt)) {
+    jsonResponse(res, 400, { error: "Job card odometer or due date is invalid." });
+    return;
+  }
+  const estimateItems = body.estimateItems == null ? [] : body.estimateItems;
+  if (!Array.isArray(estimateItems) || estimateItems.length > 20) {
+    jsonResponse(res, 400, { error: "Job estimate items are invalid." });
+    return;
+  }
+  const registration = body.registration.trim().toUpperCase();
+  const fields = {
+    customer: body.customer.trim(),
+    phone: body.phone.trim(),
+    vehicle: body.vehicle.trim(),
+    registration,
+    concern: body.concern.trim(),
+    mechanic: body.mechanic.trim(),
+    supervisor: body.supervisor.trim(),
+    odometerKm: body.odometerKm,
+    dueAt: body.dueAt
+  };
+  const db = openDatabase(dbPath);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const job = db.prepare(`
+      SELECT id,customer,phone,vehicle,registration,concern,mechanic,supervisor,status,estimate,
+        odometer_km AS odometerKm,due_at AS dueAt,created_at AS createdAt
+      FROM jobs WHERE id=? AND deleted_at IS NULL
+    `).get(jobId);
+    if (!job) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 404, { error: "Service job was not found." });
+      return;
+    }
+    if (db.prepare("SELECT 1 FROM service_invoices WHERE job_id=?").get(jobId)) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 409, { error: "A job card cannot be edited after its final bill is created." });
+      return;
+    }
+    const previousItems = db.prepare(`
+      SELECT service_item_id AS serviceItemId,name,quantity,unit_price AS unitPrice
+      FROM job_estimate_items WHERE job_id=? ORDER BY rowid
+    `).all(jobId);
+    const itemIds = new Set();
+    let estimate = 0;
+    for (const item of estimateItems) {
+      if (!item || typeof item.serviceItemId !== "string" || !item.serviceItemId ||
+          item.serviceItemId.length > 128 || itemIds.has(item.serviceItemId) ||
+          typeof item.name !== "string" || !item.name.trim() || item.name.length > 120 ||
+          !Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 10000 ||
+          !Number.isSafeInteger(item.unitPrice) || item.unitPrice < 0 || item.unitPrice > 100_000_000 ||
+          !db.prepare("SELECT 1 FROM service_catalog WHERE id=?").get(item.serviceItemId)) {
+        db.exec("ROLLBACK");
+        jsonResponse(res, 400, { error: "A job estimate item is invalid or no longer exists in the service menu." });
+        return;
+      }
+      itemIds.add(item.serviceItemId);
+      estimate += item.quantity * item.unitPrice;
+      if (!Number.isSafeInteger(estimate) || estimate > 100_000_000) {
+        db.exec("ROLLBACK");
+        jsonResponse(res, 400, { error: "Job estimate exceeds the allowed amount." });
+        return;
+      }
+    }
+    const updatedAt = Date.now();
+    db.prepare(`
+      UPDATE jobs SET customer=?,phone=?,vehicle=?,registration=?,concern=?,mechanic=?,supervisor=?,
+        estimate=?,odometer_km=?,due_at=? WHERE id=?
+    `).run(fields.customer, fields.phone, fields.vehicle, fields.registration, fields.concern,
+      fields.mechanic, fields.supervisor, estimate, fields.odometerKm, fields.dueAt, jobId);
+    db.prepare("DELETE FROM job_estimate_items WHERE job_id=?").run(jobId);
+    const insertItem = db.prepare(`
+      INSERT INTO job_estimate_items (job_id,service_item_id,name,quantity,unit_price)
+      VALUES (?,?,?,?,?)
+    `);
+    for (const item of estimateItems) {
+      insertItem.run(jobId, item.serviceItemId, item.name.trim(), item.quantity, item.unitPrice);
+    }
+    db.prepare(`
+      INSERT INTO vehicles (registration,customer,phone,make_model,current_mileage,updated_at)
+      VALUES (?,?,?,?,?,?)
+      ON CONFLICT(registration) DO UPDATE SET
+        customer=excluded.customer,phone=excluded.phone,make_model=excluded.make_model,
+        current_mileage=MAX(vehicles.current_mileage,excluded.current_mileage),updated_at=excluded.updated_at
+    `).run(registration, fields.customer, fields.phone, fields.vehicle, fields.odometerKm, updatedAt);
+    logAudit(db, user.id, "job.updated", "job", jobId, {
+      before: { ...job, estimateItems: previousItems },
+      after: { ...fields, estimate, estimateItems }
+    }, updatedAt);
+    db.exec("COMMIT");
+    jsonResponse(res, 200, { jobId, estimate, updatedAt });
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* The transaction may already have rolled back. */ }
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
+function softDeleteServiceJob(dbPath, req, res, jobId) {
+  const user = serviceUser(req, dbPath, res);
+  if (!user) return;
+  const db = openDatabase(dbPath);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const job = db.prepare(`
+      SELECT id,customer,registration,mechanic,status FROM jobs
+      WHERE id=? AND deleted_at IS NULL
+    `).get(jobId);
+    if (!job) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 404, { error: "Service job was not found." });
+      return;
+    }
+    if (db.prepare("SELECT 1 FROM service_invoices WHERE job_id=?").get(jobId)) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 409, { error: "A job card cannot be deleted after its final bill is created." });
+      return;
+    }
+    if (db.prepare("SELECT 1 FROM service_part_issues WHERE job_id=?").get(jobId)) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 409, { error: "Return or remove issued parts before deleting this job card." });
+      return;
+    }
+    const deletedAt = Date.now();
+    db.prepare("UPDATE jobs SET deleted_at=?,deleted_by=? WHERE id=?").run(deletedAt, user.id, jobId);
+    logAudit(db, user.id, "job.deleted", "job", jobId, {
+      customer: job.customer, registration: job.registration, mechanic: job.mechanic, status: job.status
+    }, deletedAt);
+    db.exec("COMMIT");
+    jsonResponse(res, 200, { jobId, deletedAt });
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* The transaction may already have rolled back. */ }
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
 function issueServiceParts(dbPath, req, res, body, jobId) {
   const user = serviceUser(req, dbPath, res);
   if (!user) return;
@@ -2394,20 +2728,20 @@ function issueServiceParts(dbPath, req, res, body, jobId) {
       jsonResponse(res, 200, { batchId, duplicate: true });
       return;
     }
-    const job = db.prepare("SELECT status FROM jobs WHERE id=?").get(jobId);
+    const job = db.prepare("SELECT status FROM jobs WHERE id=? AND deleted_at IS NULL").get(jobId);
     if (!job) {
       db.exec("ROLLBACK");
       jsonResponse(res, 404, { error: "Service job was not found." });
       return;
     }
-    if (!["In Progress", "Completed"].includes(job.status)) {
-      db.exec("ROLLBACK");
-      jsonResponse(res, 400, { error: "Start the job before issuing parts." });
-      return;
-    }
     if (db.prepare("SELECT 1 FROM service_invoices WHERE job_id=?").get(jobId)) {
       db.exec("ROLLBACK");
       jsonResponse(res, 409, { error: "Parts cannot be issued after the final service bill is created." });
+      return;
+    }
+    if (job.status !== "In Progress") {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 400, { error: "Start the job before issuing parts." });
       return;
     }
     const lines = [];
@@ -2491,7 +2825,7 @@ function createServiceInvoice(dbPath, req, res, body, jobId) {
   const db = openDatabase(dbPath);
   try {
     db.exec("BEGIN IMMEDIATE");
-    const job = db.prepare("SELECT id,status,concern FROM jobs WHERE id=?").get(jobId);
+    const job = db.prepare("SELECT id,status,concern FROM jobs WHERE id=? AND deleted_at IS NULL").get(jobId);
     if (!job) {
       db.exec("ROLLBACK");
       jsonResponse(res, 404, { error: "Service job was not found." });
@@ -2503,7 +2837,7 @@ function createServiceInvoice(dbPath, req, res, body, jobId) {
       jsonResponse(res, 409, { error: "A final bill already exists for this job." });
       return;
     }
-    if (!["In Progress", "Completed"].includes(job.status)) {
+    if (job.status !== "In Progress") {
       db.exec("ROLLBACK");
       jsonResponse(res, 400, { error: "Start the job before creating its final bill." });
       return;
@@ -2733,14 +3067,17 @@ function saveServiceItems(dbPath, req, res, body) {
       UPDATE service_catalog SET name=?,unit_price=?,updated_at=? WHERE id=?
     `);
     for (const item of normalizedUpdates) {
-      const result = update.run(item.name, item.unitPrice, Date.now(), item.id);
-      if (!result.changes) {
+      const previous = db.prepare(`
+        SELECT name,unit_price AS unitPrice FROM service_catalog WHERE id=?
+      `).get(item.id);
+      if (!previous) {
         db.exec("ROLLBACK");
         jsonResponse(res, 404, { error: "A service item was not found. Reload the service menu and try again." });
         return;
       }
+      update.run(item.name, item.unitPrice, Date.now(), item.id);
       logAudit(db, user.id, "service_item.updated", "service_item", item.id, {
-        name: item.name, unitPrice: item.unitPrice
+        before: previous, after: { name: item.name, unitPrice: item.unitPrice }
       });
     }
     if (normalizedNewItem) {
@@ -2845,25 +3182,28 @@ function serviceData(db, registration, includeCosts) {
       j.estimate,j.odometer_km AS odometerKm,j.created_at AS createdAt,j.due_at AS dueAt,
       (SELECT COUNT(*) FROM job_photos p WHERE p.job_id=j.id) AS photoCount
     FROM jobs j
-    WHERE j.registration=? OR instr(lower(j.registration),lower(?))>0
-      OR instr(lower(j.customer),lower(?))>0 OR instr(lower(j.phone),lower(?))>0
+    WHERE j.deleted_at IS NULL AND (j.registration=? OR instr(lower(j.registration),lower(?))>0
+      OR instr(lower(j.customer),lower(?))>0 OR instr(lower(j.phone),lower(?))>0)
     ORDER BY j.created_at DESC LIMIT 200
   `).all(normalized, search, search, search) : db.prepare(`
     SELECT j.id,j.customer,j.phone,j.vehicle,j.registration,j.concern,j.mechanic,j.supervisor,j.status,
       j.estimate,j.odometer_km AS odometerKm,j.created_at AS createdAt,j.due_at AS dueAt,
       (SELECT COUNT(*) FROM job_photos p WHERE p.job_id=j.id) AS photoCount
-    FROM jobs j ORDER BY j.created_at DESC LIMIT 100
+    FROM jobs j WHERE j.deleted_at IS NULL ORDER BY j.created_at DESC LIMIT 100
   `).all();
   const jobsWithItems = loadJobEstimateItems(db, jobs, includeCosts);
   const claims = db.prepare(`
     SELECT c.id,c.job_id AS jobId,j.registration,j.customer,c.claim_type AS claimType,
       c.claim_ref AS claimReference,c.status,c.amount,c.notes,c.created_at AS createdAt,c.updated_at AS updatedAt
     FROM service_claims c JOIN jobs j ON j.id=c.job_id
+    WHERE j.deleted_at IS NULL
     ORDER BY c.created_at DESC LIMIT 200
   `).all();
   const reminders = db.prepare(`
     SELECT id,registration,customer,phone,due_at AS dueAt,due_mileage AS dueMileage,
-      consent,status,notes,created_at AS createdAt,completed_at AS completedAt
+      consent,status,notes,created_at AS createdAt,completed_at AS completedAt,
+      reminder_sent AS reminderSent,whatsapp_sent_at AS whatsappSentAt,
+      whatsapp_last_error AS whatsappLastError
     FROM service_reminders ORDER BY CASE status WHEN 'Pending' THEN 0 ELSE 1 END,due_at LIMIT 200
   `).all();
   const vehicles = normalized
@@ -3061,7 +3401,7 @@ function createServiceClaim(dbPath, req, res, body) {
   }
   const db = openDatabase(dbPath);
   try {
-    if (!db.prepare("SELECT 1 FROM jobs WHERE id=?").get(jobId)) {
+    if (!db.prepare("SELECT 1 FROM jobs WHERE id=? AND deleted_at IS NULL").get(jobId)) {
       jsonResponse(res, 400, { error: "Choose an existing service job." });
       return;
     }
@@ -3175,7 +3515,7 @@ function jobPhotoUser(req, dbPath, res, jobId) {
   }
   const db = openDatabase(dbPath);
   try {
-    const job = db.prepare("SELECT mechanic FROM jobs WHERE id=?").get(jobId);
+    const job = db.prepare("SELECT mechanic FROM jobs WHERE id=? AND deleted_at IS NULL").get(jobId);
     if (!job) {
       jsonResponse(res, 404, { error: "Service job was not found." });
       return null;
@@ -3297,7 +3637,7 @@ function getReports(dbPath, req, res, url) {
     `).get(start, end).total;
     const completedJobs = db.prepare(`
       SELECT COUNT(*) AS count,COALESCE(SUM(estimate),0) AS amount
-      FROM jobs WHERE status='Completed' AND completed_at>=? AND completed_at<?
+      FROM jobs WHERE deleted_at IS NULL AND status='Completed' AND completed_at>=? AND completed_at<?
     `).get(start, end);
     const serviceInvoices = db.prepare(`
       SELECT COUNT(*) AS count,COALESCE(SUM(subtotal),0) AS revenue,
@@ -3317,7 +3657,7 @@ function getReports(dbPath, req, res, url) {
       SELECT j.mechanic,COUNT(*) AS completedJobs,COALESCE(SUM(j.estimate),0) AS estimateTotal,
         COALESCE(SUM(si.subtotal),0) AS invoicedTotal
       FROM jobs j LEFT JOIN service_invoices si ON si.job_id=j.id
-      WHERE j.status='Completed' AND j.completed_at>=? AND j.completed_at<?
+      WHERE j.deleted_at IS NULL AND j.status='Completed' AND j.completed_at>=? AND j.completed_at<?
       GROUP BY j.mechanic ORDER BY completedJobs DESC,invoicedTotal DESC
     `).all(start, end);
     const movements = db.prepare(`
@@ -3417,6 +3757,10 @@ async function handleRequest(req, res, options, failedLogins) {
     getReports(dbPath, req, res, url);
     return;
   }
+  if (req.method === "GET" && pathname === "/api/audit-log") {
+    getAuditLog(dbPath, req, res, url);
+    return;
+  }
   if (req.method === "POST") {
     let body;
     try {
@@ -3471,6 +3815,14 @@ async function handleRequest(req, res, options, failedLogins) {
       }
       try {
         const result = await backupManager.run(user.id);
+        const db = openDatabase(dbPath);
+        try {
+          logAudit(db, user.id, "backup.recovery_checked", "backup_run", result.id, {
+            status: result.status, integrityResult: result.integrityResult
+          }, result.createdAt);
+        } finally {
+          db.close();
+        }
         jsonResponse(res, 201, result);
       } catch (error) {
         console.error("Owner-triggered backup recovery test failed.", error);
@@ -3555,6 +3907,10 @@ async function handleRequest(req, res, options, failedLogins) {
       createPurchaseOrder(dbPath, req, res, body);
       return;
     }
+    if (pathname === "/api/purchasing/reorder-queue") {
+      addLowStockToGrnQueue(dbPath, req, res, body);
+      return;
+    }
     const approvalOrder = pathname.match(/^\/api\/purchase-orders\/([^/]+)\/approve$/);
     if (approvalOrder) {
       approveDraftPurchaseOrder(dbPath, req, res, approvalOrder[1]);
@@ -3601,6 +3957,11 @@ async function handleRequest(req, res, options, failedLogins) {
       issueServiceParts(dbPath, req, res, body, serviceParts[1]);
       return;
     }
+    const serviceJobEdit = pathname.match(/^\/api\/service\/jobs\/([^/]+)\/edit$/);
+    if (serviceJobEdit) {
+      updateServiceJob(dbPath, req, res, body, serviceJobEdit[1]);
+      return;
+    }
     const serviceInvoice = pathname.match(/^\/api\/service\/jobs\/([^/]+)\/invoice$/);
     if (serviceInvoice) {
       createServiceInvoice(dbPath, req, res, body, serviceInvoice[1]);
@@ -3635,6 +3996,16 @@ async function handleRequest(req, res, options, failedLogins) {
       return;
     }
     jsonResponse(res, 404, { error: "Endpoint not found." });
+    return;
+  }
+  const grnQueueDelete = pathname.match(/^\/api\/purchasing\/reorder-queue\/([^/]+)$/);
+  if (req.method === "DELETE" && grnQueueDelete) {
+    removeGrnQueueItem(dbPath, req, res, grnQueueDelete[1]);
+    return;
+  }
+  const serviceJobDelete = pathname.match(/^\/api\/service\/jobs\/([^/]+)$/);
+  if (req.method === "DELETE" && serviceJobDelete) {
+    softDeleteServiceJob(dbPath, req, res, serviceJobDelete[1]);
     return;
   }
   if (req.method === "DELETE" && pathname === "/api/session") {
@@ -3677,7 +4048,7 @@ async function handleRequest(req, res, options, failedLogins) {
         SELECT id,customer,phone,vehicle,registration,concern,mechanic,supervisor,status,estimate,
                odometer_km AS odometerKm,created_at AS createdAt,due_at AS dueAt,
                (SELECT COUNT(*) FROM job_photos p WHERE p.job_id=jobs.id) AS photoCount
-        FROM jobs ORDER BY created_at DESC LIMIT 500
+        FROM jobs WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 500
       `);
       const serviceItems = db.prepare(`
         SELECT id,name,unit_price AS unitPrice
@@ -3696,7 +4067,7 @@ async function handleRequest(req, res, options, failedLogins) {
           FROM products ORDER BY name
         `).all()
         : user.role === "supervisor" ? db.prepare(`
-          SELECT id,name,sku,stock,price
+          SELECT id,name,sku,barcode,stock,price
           FROM products ORDER BY name
         `).all() : [];
       const salesRows = ["owner", "cashier"].includes(user.role) ? sales.all() : [];
@@ -3705,7 +4076,7 @@ async function handleRequest(req, res, options, failedLogins) {
           SELECT id,customer,phone,vehicle,registration,concern,mechanic,supervisor,status,estimate,
                  odometer_km AS odometerKm,created_at AS createdAt,due_at AS dueAt,
                  (SELECT COUNT(*) FROM job_photos p WHERE p.job_id=jobs.id) AS photoCount
-          FROM jobs WHERE mechanic=? ORDER BY created_at DESC LIMIT 500
+          FROM jobs WHERE deleted_at IS NULL AND mechanic=? ORDER BY created_at DESC LIMIT 500
         `).all(user.displayName)
         : ["owner", "supervisor"].includes(user.role) ? jobs.all() : [];
       const conflictRows = ["owner", "storekeeper"].includes(user.role) ? conflicts.all() : [];
@@ -3714,7 +4085,7 @@ async function handleRequest(req, res, options, failedLogins) {
       jsonResponse(res, 200, {
         user, products: productRows, sales: salesRows, jobs: jobsWithItems,
         serviceItems: serviceItemRows, taxSettings: getTaxSettings(db),
-        ...(["owner", "cashier"].includes(user.role) ? { bankTransferDetails } : {}),
+        ...(["owner", "cashier", "supervisor"].includes(user.role) ? { bankTransferDetails } : {}),
         conflicts: conflictRows, serverTime: Date.now()
       });
     } finally {
@@ -3818,7 +4189,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
   };
   let backupTimer;
-  server.on("close", () => clearInterval(backupTimer));
+  const whatsappReminderTask = startWhatsAppReminderSchedule({ dbPath: process.env.TORQUEDESK_DB || join(ROOT, "torquedesk.sqlite3") });
+  server.on("close", () => {
+    clearInterval(backupTimer);
+    if (whatsappReminderTask) whatsappReminderTask.stop();
+  });
   server.listen(port, host, () => {
     console.log("TorqueDesk listening at http://%s:%s", host, port);
     console.log("For multi-device use, deploy behind HTTPS; do not expose this development server directly.");

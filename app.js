@@ -5,6 +5,7 @@
   const STORAGE_KEY = "torquedesk-mvp-v1";
   const DEFAULT_SUPERVISOR = "T.K.D.Saman Sirimanna";
   const DEFAULT_SUPPLIER_LEAD_TIME_DAYS = 14;
+  const LOW_STOCK_REORDER_THRESHOLD = 5;
   const MECHANIC_NAMES = ["Sachintha Dilshan", "Sumith jeewakumara", "JANIDU KESHARA", "Sithum manahara"];
   const currency = new Intl.NumberFormat("en-LK", {
     style: "currency",
@@ -20,6 +21,7 @@
     configured: false
   };
   let bankTransferDetails = Object.assign({}, defaultBankTransferDetails);
+  let pendingServiceBankTransfer = null;
   const initialData = {
     products: Array.isArray(globalThis.TORQUEDESK_IMPORT_PRODUCTS) ? globalThis.TORQUEDESK_IMPORT_PRODUCTS : [
       { id: "p1", name: "Engine Oil 10W30", sku: "TVS-EO-10W30", barcode: "8901234500012", category: "TVS Genuine", rack: "A-01", stock: 18, minStock: 8, cost: 410, price: 520 },
@@ -67,6 +69,11 @@
     backupRuns: null,
     backupLoading: false,
     backupRunning: false,
+    auditLog: null,
+    auditLogLoading: false,
+    auditSearch: "",
+    auditFrom: "",
+    auditTo: "",
     reportTo: new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10),
     reportFrom: new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 7) + "-01",
     cart: [],
@@ -179,7 +186,7 @@
   function mergeServerSnapshot(snapshot) {
     removeDemoRecords();
     const role = state.currentUser ? state.currentUser.role : "";
-    if (snapshot.bankTransferDetails && ["owner", "cashier"].includes(role)) {
+    if (snapshot.bankTransferDetails && ["owner", "cashier", "supervisor"].includes(role)) {
       bankTransferDetails = Object.assign({}, snapshot.bankTransferDetails);
     }
     if (snapshot.taxSettings) state.taxSettings = snapshot.taxSettings;
@@ -227,7 +234,7 @@
       state.data.sales = [];
     }
     const pendingJobEvents = state.data.outbox.filter(function (event) {
-      return event.type === "job.create" || event.type === "job.status";
+      return event.type === "job.create" || event.type === "job.status" || event.type === "job.mechanic";
     });
     if (["owner", "supervisor", "mechanic"].includes(role)) {
       const pendingJobIds = new Set(pendingJobEvents.filter(function (event) { return event.type === "job.create"; })
@@ -238,7 +245,11 @@
       }));
       pendingJobEvents.filter(function (event) { return event.type === "job.status"; }).forEach(function (event) {
         const job = state.data.jobs.find(function (item) { return item.id === event.payload.id; });
-        if (job) job.status = event.payload.status;
+        if (job && !job.invoice) job.status = event.payload.status;
+      });
+      pendingJobEvents.filter(function (event) { return event.type === "job.mechanic"; }).forEach(function (event) {
+        const job = state.data.jobs.find(function (item) { return item.id === event.payload.id; });
+        if (job && !job.invoice) job.mechanic = event.payload.mechanic;
       });
     } else {
       state.data.jobs = [];
@@ -295,7 +306,11 @@
     const todaySales = state.data.sales.filter(function (sale) { return sale.date >= todayStart(); });
     const revenue = todaySales.reduce(function (sum, sale) { return sum + sale.total; }, 0);
     const inProgress = state.data.jobs.filter(function (job) { return job.status === "In Progress"; }).length;
-    const alerts = state.data.products.filter(function (product) { return product.stock <= product.minStock; });
+    const alerts = state.data.products.filter(function (product) {
+      return product.stock <= Math.max(product.minStock, LOW_STOCK_REORDER_THRESHOLD);
+    });
+    const canQueueLowStock = location.protocol !== "file:" &&
+      (!state.currentUser || ["owner", "storekeeper"].includes(state.currentUser.role));
     const configuredMinimums = state.data.products.filter(function (product) { return product.minStock > 0; }).length;
     const recent = state.data.sales.slice().sort(function (a, b) { return b.date - a.date; }).slice(0, 4);
     const hour = new Date().getHours();
@@ -305,11 +320,11 @@
       statCard("Today’s sales", money(revenue), "↗", "blue", '<span class="positive">' + todaySales.length + ' transactions</span> recorded today') +
       statCard("Active service jobs", String(inProgress), "⚙", "green", state.data.jobs.filter(function (job) { return job.status === "Pending"; }).length + " waiting for service") +
       statCard("Inventory items", String(state.data.products.length), "▦", "gold", state.data.products.reduce(function (sum, product) { return sum + product.stock; }, 0) + " total units in stock") +
-      statCard("Stock alerts", String(alerts.length), "!", "", alerts.length ? "Items at or below minimum stock" : configuredMinimums === state.data.products.length ? "All parts are above minimum" : "Minimum levels missing for " + (state.data.products.length - configuredMinimums) + " parts") +
+      statCard("Stock alerts", String(alerts.length), "!", "", alerts.length ? "At or below minimum stock or the 5-unit threshold" : configuredMinimums === state.data.products.length ? "All parts are above minimum" : "Minimum levels missing for " + (state.data.products.length - configuredMinimums) + " parts") +
       '</section>' +
       '<div class="dashboard-grid"><section class="panel"><div class="panel-heading"><div><h2>Counter sales</h2><p>Sales revenue over the last 7 days</p></div><div class="chart-legend"><span><i class="legend-dot"></i>Sales</span></div></div>' + renderChart() + '</section>' +
       '<section class="panel"><div class="panel-heading"><div><h2>Stock alerts</h2><p>Parts to reorder soon</p></div><button class="text-link" data-view="inventory">View inventory</button></div><div class="alert-list">' + (alerts.length ? alerts.slice(0, 4).map(function (product) {
-        return '<div class="alert-row"><span class="alert-symbol">!</span><div class="alert-copy"><strong>' + escapeHtml(product.name) + '</strong><small>' + escapeHtml(product.sku) + ' · Rack ' + escapeHtml(product.rack) + '</small></div><span class="alert-stock">' + product.stock + ' left</span></div>';
+        return '<div class="alert-row"><span class="alert-symbol">!</span><div class="alert-copy"><strong>' + escapeHtml(product.name) + '</strong><small>' + escapeHtml(product.sku) + ' · Rack ' + escapeHtml(product.rack) + '</small></div><span class="alert-stock">' + product.stock + ' left</span>' + (canQueueLowStock && product.stock <= LOW_STOCK_REORDER_THRESHOLD ? '<button class="text-link" data-action="add-low-stock-to-purchasing" data-id="' + escapeHtml(product.id) + '">Order</button>' : "") + '</div>';
       }).join("") : '<div class="empty-state">' + (configuredMinimums === state.data.products.length ? "No stock alerts. You’re all set." : "Set minimum stock levels to enable alerts for every part.") + '</div>') +
       state.data.conflicts.map(function (conflict) {
         const product = state.data.products.find(function (item) { return item.id === conflict.productId; });
@@ -374,7 +389,7 @@
           ? money(product.price) + (product.price <= product.cost ? '<small class="purchase-subline">Review margin · cost ' + money(product.cost) + '</small>' : "")
           : "Not set";
         const taxPercent = Number(product.taxPercent) || 0;
-        return '<tr><td><div class="part-cell"><span class="part-icon">▦</span><div><strong>' + escapeHtml(product.name) + '</strong><small>' + escapeHtml(product.sku) + ' · ' + escapeHtml(product.barcode) + '</small></div></div></td><td><span class="category-chip">' + escapeHtml(product.category) + '</span></td><td>' + escapeHtml(product.rack) + '</td><td><strong>' + product.stock + '</strong> <span style="color:#a0a4ad">/ min ' + product.minStock + '</span></td><td>' + priceLabel + '</td><td>' + taxPercent + '%' + (state.taxSettings.mode === "disabled" && taxPercent > 0 ? '<small class="purchase-subline">not applied</small>' : "") + '</td><td><span class="badge ' + status.className + '">' + status.text + '</span></td><td><button class="row-action" data-action="edit-price" data-id="' + escapeHtml(product.id) + '" aria-label="Set selling price and minimum stock for ' + escapeHtml(product.name) + '" title="Set selling price and minimum stock">Setup</button>' + (state.currentUser && state.currentUser.role === "owner" ? '<button class="row-action" data-action="edit-product-tax" data-id="' + escapeHtml(product.id) + '" aria-label="Set tax rate for ' + escapeHtml(product.name) + '" title="Set tax rate">Tax</button>' : "") + '<button class="row-action" data-action="edit-barcode" data-id="' + escapeHtml(product.id) + '" aria-label="Set barcode for ' + escapeHtml(product.name) + '" title="Set barcode or QR value">Code</button><button class="row-action" data-action="adjust-stock" data-id="' + escapeHtml(product.id) + '" aria-label="Adjust stock for ' + escapeHtml(product.name) + '" title="Adjust stock">＋</button></td></tr>';
+        return '<tr><td><div class="part-cell"><span class="part-icon">▦</span><div><strong>' + escapeHtml(product.name) + '</strong><small>' + escapeHtml(product.sku) + ' · ' + escapeHtml(product.barcode) + '</small></div></div></td><td><span class="category-chip">' + escapeHtml(product.category) + '</span></td><td>' + escapeHtml(product.rack) + '</td><td><strong>' + product.stock + '</strong> <span style="color:#a0a4ad">/ min ' + product.minStock + '</span></td><td>' + priceLabel + '</td><td>' + taxPercent + '%' + (state.taxSettings.mode === "disabled" && taxPercent > 0 ? '<small class="purchase-subline">not applied</small>' : "") + '</td><td><span class="badge ' + status.className + '">' + status.text + '</span></td><td>' + (location.protocol !== "file:" && state.currentUser && ["owner", "storekeeper"].includes(state.currentUser.role) && product.stock <= LOW_STOCK_REORDER_THRESHOLD ? '<button class="row-action" data-action="add-low-stock-to-purchasing" data-id="' + escapeHtml(product.id) + '" title="Add to Purchasing order list">Order</button>' : "") + '<button class="row-action" data-action="edit-price" data-id="' + escapeHtml(product.id) + '" aria-label="Set selling price and minimum stock for ' + escapeHtml(product.name) + '" title="Set selling price and minimum stock">Setup</button>' + (state.currentUser && state.currentUser.role === "owner" ? '<button class="row-action" data-action="edit-product-tax" data-id="' + escapeHtml(product.id) + '" aria-label="Set tax rate for ' + escapeHtml(product.name) + '" title="Set tax rate">Tax</button>' : "") + '<button class="row-action" data-action="edit-barcode" data-id="' + escapeHtml(product.id) + '" aria-label="Set barcode for ' + escapeHtml(product.name) + '" title="Set barcode or QR value">Code</button><button class="row-action" data-action="adjust-stock" data-id="' + escapeHtml(product.id) + '" aria-label="Adjust stock for ' + escapeHtml(product.name) + '" title="Adjust stock">＋</button></td></tr>';
       }).join("") : '<tr><td colspan="8"><div class="empty-state">No parts found. Try a different search or category.</div></td></tr>') +
       '</tbody></table></div><div class="table-tools"><span style="color:#999da6;font-size:10px">Showing ' + filtered.length + ' of ' + state.data.products.length + ' parts. Setup filter includes missing minimum stock or a selling price at/below cost.</span></div></div>';
   }
@@ -437,8 +452,9 @@
         const columnJobs = jobs.filter(function (job) { return job.status === column; });
         return '<section class="job-column"><div class="column-heading"><span>' + column + '</span><span>' + columnJobs.length + '</span></div><div class="job-stack">' +
           (columnJobs.length ? columnJobs.map(function (job) {
-            const nextStatus = job.status === "Pending" ? "In Progress" : job.status === "In Progress" ? "Completed" : "";
-            return '<article class="job-card"><div class="job-card-top"><span class="job-number">' + escapeHtml(job.id) + '</span><span class="badge ' + getJobBadge(job.status) + '">' + escapeHtml(job.status) + '</span></div><h3>' + escapeHtml(job.customer) + '</h3><div class="job-vehicle">' + escapeHtml(job.vehicle) + '</div><span class="job-reg">' + escapeHtml(job.registration) + '</span><div class="job-meta"><span>Concern</span><strong>' + escapeHtml(job.concern) + '</strong></div><div class="job-meta"><span>Odometer</span><strong>' + Number(job.odometerKm || 0).toLocaleString("en-LK") + ' km</strong></div><div class="job-meta"><span>' + (job.invoice ? "Final bill" : "Est. amount") + '</span><strong>' + money(job.invoice ? job.invoice.total : job.estimate) + '</strong></div><div class="job-meta"><span>Due ' + dateLabel(job.dueAt) + '</span><strong>' + escapeHtml(job.phone) + '</strong></div><div class="job-card-footer"><span class="job-mechanic"><i class="mini-avatar">' + getInitials(job.mechanic) + '</i>' + escapeHtml(job.mechanic) + '</span>' + (nextStatus ? '<button class="job-next" data-action="advance-job" data-id="' + escapeHtml(job.id) + '">Mark ' + nextStatus.toLowerCase() + ' →</button>' : '<span class="badge badge-complete">Ready</span>') + '</div><button class="job-photo-button" data-action="view-job-estimate" data-id="' + escapeHtml(job.id) + '">View estimated bill</button>' + (canManageServiceItems ? (job.invoice ? '<button class="job-photo-button" data-action="view-service-invoice" data-id="' + escapeHtml(job.id) + '">View final bill</button>' : '<button class="job-photo-button" data-action="service-job-billing" data-id="' + escapeHtml(job.id) + '">Parts &amp; final bill</button>') : "") + '<button class="job-photo-button" data-action="job-photos" data-id="' + escapeHtml(job.id) + '">Add / view vehicle photos</button></article>';
+            const nextStatus = job.status === "Pending" ? "In Progress" : "";
+            const statusNote = job.status === "In Progress" ? "Awaiting final bill" : "Ready";
+            return '<article class="job-card"><div class="job-card-top"><span class="job-number">' + escapeHtml(job.id) + '</span><span class="badge ' + getJobBadge(job.status) + '">' + escapeHtml(job.status) + '</span></div><h3>' + escapeHtml(job.customer) + '</h3><div class="job-vehicle">' + escapeHtml(job.vehicle) + '</div><span class="job-reg">' + escapeHtml(job.registration) + '</span><div class="job-meta"><span>Concern</span><strong>' + escapeHtml(job.concern) + '</strong></div><div class="job-meta"><span>Odometer</span><strong>' + Number(job.odometerKm || 0).toLocaleString("en-LK") + ' km</strong></div><div class="job-meta"><span>' + (job.invoice ? "Final bill" : "Est. amount") + '</span><strong>' + money(job.invoice ? job.invoice.total : job.estimate) + '</strong></div><div class="job-meta"><span>Due ' + dateLabel(job.dueAt) + '</span><strong>' + escapeHtml(job.phone) + '</strong></div><div class="job-card-footer"><span class="job-mechanic"><i class="mini-avatar">' + getInitials(job.mechanic) + '</i>' + escapeHtml(job.mechanic) + '</span>' + (nextStatus ? '<button class="job-next" data-action="advance-job" data-id="' + escapeHtml(job.id) + '">Mark ' + nextStatus.toLowerCase() + ' →</button>' : '<span class="badge ' + (job.invoice ? "badge-complete" : "badge-ok") + '">' + statusNote + '</span>') + '</div><button class="job-photo-button" data-action="view-job-estimate" data-id="' + escapeHtml(job.id) + '">View estimated bill</button>' + (canManageServiceItems ? (job.invoice ? '<button class="job-photo-button" data-action="view-service-invoice" data-id="' + escapeHtml(job.id) + '">View final bill</button>' : '<button class="job-photo-button" data-action="service-job-billing" data-id="' + escapeHtml(job.id) + '">Parts &amp; final bill</button>') : "") + (canManageServiceItems && !job.invoice ? '<div class="job-admin-actions"><button class="job-photo-button" data-action="edit-job-card" data-id="' + escapeHtml(job.id) + '">Edit job card</button>' + (!(job.issuedParts || []).length ? '<button class="job-photo-button job-delete-action" data-action="delete-job-card" data-id="' + escapeHtml(job.id) + '">Delete job card</button>' : "") + '</div>' : "") + '<button class="job-photo-button" data-action="job-photos" data-id="' + escapeHtml(job.id) + '">Add / view vehicle photos</button></article>';
           }).join("") : '<div class="empty-state">No ' + column.toLowerCase() + ' jobs.</div>') + '</div></section>';
       }).join("") + '</div>';
   }
@@ -452,6 +468,41 @@
       '</tbody></table></div></div>';
   }
 
+  function auditLogView() {
+    const records = state.auditLog && state.auditLog.records || [];
+    const rows = records.map(function (record) {
+      return '<tr><td>' + escapeHtml(new Date(record.createdAt).toLocaleString("en-LK", { dateStyle: "medium", timeStyle: "short" })) +
+        '</td><td><strong>' + escapeHtml(record.actorName) + '</strong><small class="audit-actor">' + escapeHtml(record.actorUsername) + ' · ' + escapeHtml(record.actorRole) + '</small></td>' +
+        '<td><span class="category-chip">' + escapeHtml(record.action) + '</span></td><td>' + escapeHtml(record.entity) + ' · ' + escapeHtml(record.entityId) +
+        '</td><td><details><summary>View details</summary><pre>' + escapeHtml(JSON.stringify(record.details, null, 2)) + '</pre></details></td></tr>';
+    }).join("");
+    return pageHeading("ADMINISTRATION", "Audit log", "Review business changes with the actor and local date/time.", "Refresh log", "refresh-audit-log", "↻") +
+      '<form id="audit-log-filter" class="audit-log-filters"><label>Search actions, records or staff<input type="search" name="search" value="' + escapeHtml(state.auditSearch) + '" maxlength="100" placeholder="e.g. job.updated or cashier name"></label><label>From<input type="date" name="from" value="' + escapeHtml(state.auditFrom) + '"></label><label>To<input type="date" name="to" value="' + escapeHtml(state.auditTo) + '"></label><button class="button button-secondary" type="submit">Apply filters</button><button class="button button-secondary" type="button" data-action="clear-audit-filters">Clear</button></form>' +
+      '<div class="table-panel"><div class="audit-log-caption">' + (state.auditLogLoading ? "Loading audit records…" : "Latest " + (state.auditLog ? state.auditLog.limit : 250) + " matching records") + '</div><div class="table-wrap"><table class="audit-log-table"><thead><tr><th>Date / time</th><th>Who</th><th>Action</th><th>Record</th><th>Details</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="5"><div class="empty-state">' + (state.auditLogLoading ? "Loading…" : "No audit records match these filters.") + '</div></td></tr>') +
+      '</tbody></table></div></div>';
+  }
+
+  async function loadAuditLog() {
+    if (!state.currentUser || state.currentUser.role !== "owner") return;
+    state.auditLogLoading = true;
+    if (state.view === "audit-log") render();
+    try {
+      const query = new URLSearchParams();
+      if (state.auditSearch) query.set("search", state.auditSearch);
+      if (state.auditFrom) query.set("from", state.auditFrom);
+      if (state.auditTo) query.set("to", state.auditTo);
+      const suffix = query.toString();
+      state.auditLog = await serviceRequest("/api/audit-log" + (suffix ? "?" + suffix : ""));
+    } catch (error) {
+      console.error("Could not load audit records.", error);
+      showToast("Could not load audit log: " + error.message);
+    } finally {
+      state.auditLogLoading = false;
+      if (state.view === "audit-log") render();
+    }
+  }
+
   function purchasingView() {
     const data = state.purchasing;
     if (!data) {
@@ -463,6 +514,19 @@
     const payable = data.suppliers.reduce(function (sum, supplier) { return sum + Math.max(0, supplier.balance); }, 0);
     const received = data.receipts.reduce(function (sum, receipt) { return sum + receipt.total; }, 0);
     const reorder = data.reorderSuggestions || { policy: { lookbackDays: 90, bufferDays: 14, defaultLeadTimeDays: 14 }, items: [] };
+    const queueItems = data.grnQueue || [];
+    const queuedIds = new Set(queueItems.map(function (item) { return item.productId; }));
+    const lowStockItems = data.lowStockProducts || [];
+    const lowStockPanel = '<section class="table-panel purchasing-panel"><div class="table-tools"><div><strong>Low-stock suggestions</strong><p class="purchase-subline">Parts with five or fewer units in stock. Add the parts you want included in the client order list.</p></div></div><div class="table-wrap"><table><thead><tr><th>Part</th><th>Part number</th><th>Stock</th><th>Part cost</th><th></th></tr></thead><tbody>' +
+      (lowStockItems.length ? lowStockItems.map(function (item) {
+        return '<tr><td><strong>' + escapeHtml(item.name) + '</strong></td><td>' + escapeHtml(item.sku) + '</td><td>' + item.stock + '</td><td>' + money(item.cost) + '</td><td><button class="row-action" data-action="add-low-stock-to-purchasing" data-id="' + escapeHtml(item.productId) + '"' + (queuedIds.has(item.productId) ? " disabled" : "") + '>' + (queuedIds.has(item.productId) ? "Added" : "Add to order list") + '</button></td></tr>';
+      }).join("") : '<tr><td colspan="5"><div class="empty-state">No parts are at or below five units in stock.</div></td></tr>') +
+      '</tbody></table></div></section>';
+    const grnQueuePanel = '<section class="table-panel purchasing-panel"><div class="table-tools"><div><strong>Client order list</strong><p class="purchase-subline">Print or save a PDF with each part code, name and current stock. The client will decide order quantities.</p></div><button class="button button-primary" data-action="print-low-stock-order-list"' + (!queueItems.length ? " disabled" : "") + '>↓ Print / Save as PDF</button></div><div class="table-wrap"><table><thead><tr><th>Part code</th><th>Part name</th><th>Current stock</th><th></th></tr></thead><tbody>' +
+      (queueItems.length ? queueItems.map(function (item) {
+        return '<tr><td>' + escapeHtml(item.sku) + '</td><td>' + escapeHtml(item.name) + '</td><td>' + item.stock + '</td><td><button class="row-action" data-action="remove-grn-queue-item" data-id="' + escapeHtml(item.productId) + '">Remove</button></td></tr>';
+      }).join("") : '<tr><td colspan="4"><div class="empty-state">Add low-stock parts here from Inventory or the dashboard.</div></td></tr>') +
+      '</tbody></table></div></section>';
     return pageHeading("STOCK & SUPPLIERS", "Purchasing", "Receive goods into inventory, manage returns and track supplier balances.", "Add supplier", "add-supplier", "＋") +
       '<section class="stats-grid">' +
       statCard("Suppliers", String(data.suppliers.length), "♙", "blue", "Saved supplier accounts") +
@@ -471,6 +535,7 @@
       statCard("Supplier balances", money(payable), "LKR", "green", "Payable balance; supplier credits excluded") +
       statCard("Received purchases", money(received), "↓", "", "Latest 100 goods receipts") +
       '</section>' +
+      lowStockPanel + grnQueuePanel +
       '<section class="table-panel purchasing-panel"><div class="table-tools"><div><strong>Suggested reorders</strong><p class="purchase-subline">Based on the last ' + reorder.policy.lookbackDays + ' days of net sales, supplier lead time plus a ' + reorder.policy.bufferDays + '-day buffer, current stock, open orders and drafts.</p></div></div><div class="table-wrap"><table><thead><tr><th>Part</th><th>Stock</th><th>Sold · 90d</th><th>Supplier lead time</th><th>On order / draft</th><th>Suggested qty</th><th>Reason</th><th></th></tr></thead><tbody>' +
       (reorder.items.length ? reorder.items.map(function (item) {
         return '<tr><td><strong>' + escapeHtml(item.name) + '</strong><small class="purchase-subline">' + escapeHtml(item.sku) + ' · ' + money(item.cost) + ' unit cost</small></td><td>' + item.stock + ' / target ' + item.targetStock + '</td><td>' + item.soldLast90Days + '<small class="purchase-subline">' + item.averageDailyDemand + ' per day</small></td><td>' + escapeHtml(item.supplierName || "Choose supplier") + '<small class="purchase-subline">' + item.leadTimeDays + ' days · ' + escapeHtml(item.leadTimeSource) + '</small></td><td>' + item.onOrderQuantity + (item.draftQuantity ? '<small class="purchase-subline">' + item.draftQuantity + ' in draft</small>' : "") + '</td><td><strong>' + item.suggestedQuantity + '</strong></td><td>' + escapeHtml(item.reason) + (item.daysOfStock == null ? "" : '<small class="purchase-subline">About ' + item.daysOfStock + ' days of stock</small>') + '</td><td><button class="row-action" data-action="create-reorder-draft" data-id="' + escapeHtml(item.productId) + '">Create draft</button></td></tr>';
@@ -585,18 +650,41 @@
     });
   }
 
-  function collectServiceInvoicePaymentModal(invoice) {
+  function collectServiceInvoicePaymentModal(invoice, draft) {
+    draft = draft || {};
     openModal("Record service payment", invoice.id + " · remaining balance " + money(invoice.balanceDue), [
-      field("amount", "Payment amount (LKR)", { type: "number", min: 1, max: invoice.balanceDue, step: 1 }),
-      field("method", "Payment method", { options: ["Cash", "Bank transfer", "Other"] }),
-      field("note", "Note", { required: false, full: true })
+      field("amount", "Payment amount (LKR)", { type: "number", min: 1, max: invoice.balanceDue, step: 1, value: draft.amount || "" }),
+      field("method", "Payment method", { options: ["Cash", "Bank transfer", "Other"], value: draft.method || "Cash" }),
+      serviceCashConfirmationField(),
+      field("note", "Note", { required: false, full: true, value: draft.note || "" })
     ].join(""), "Save payment", async function (form) {
-      await billingRequest("/api/service/invoices/" + encodeURIComponent(invoice.id) + "/payments", {
-        amount: Number(form.get("amount")), method: form.get("method"), note: form.get("note").trim()
-      });
-      await loadBilling();
-      showToast("Service payment recorded.");
-    });
+      const amount = Number(form.get("amount"));
+      const method = form.get("method");
+      const note = String(form.get("note") || "").trim();
+      if (method === "Cash" && form.get("cashReceived") !== "on") {
+        showToast("Confirm that the cash was received before saving this payment.");
+        return false;
+      }
+      const savePayment = async function () {
+        await billingRequest("/api/service/invoices/" + encodeURIComponent(invoice.id) + "/payments", {
+          amount, method, note
+        });
+        await loadBilling();
+        showToast("Service payment recorded.");
+      };
+      const savedValues = { amount, method, note };
+      if (method === "Bank transfer") {
+        showServiceBankTransferDetails(amount, savePayment, function () {
+          collectServiceInvoicePaymentModal(invoice, savedValues);
+        });
+        return false;
+      }
+      await savePayment();
+    }, { closeOnBackdrop: false });
+    const form = document.getElementById("modal-form");
+    updateServiceCashConfirmation(form);
+    form.addEventListener("input", function () { updateServiceCashConfirmation(form); });
+    form.addEventListener("change", function () { updateServiceCashConfirmation(form); });
   }
 
   function returnSaleModal(sale) {
@@ -805,11 +893,13 @@
         return '<tr><td>' + dateLabel(claim.createdAt) + '</td><td>' + escapeHtml(claim.jobId) + '</td><td>' + escapeHtml(claim.registration) + '</td><td>' + escapeHtml(claim.claimType) + '</td><td>' + escapeHtml(claim.claimReference || "—") + '</td><td>' + money(claim.amount) + '</td><td><span class="badge ' + (claim.status === "Approved" || claim.status === "Paid" ? "badge-ok" : claim.status === "Rejected" ? "badge-out" : "badge-pending") + '">' + escapeHtml(claim.status) + '</span></td><td><button class="row-action" data-action="update-service-claim" data-id="' + escapeHtml(claim.id) + '">Update</button></td></tr>';
       }).join("") : '<tr><td colspan="8"><div class="empty-state">Claims will be listed here.</div></td></tr>') +
       '</tbody></table></div></section>' +
-      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Service reminders</strong><span class="purchase-subline">Consent is recorded; message delivery requires an SMS/WhatsApp provider.</span></div><div class="table-wrap"><table><thead><tr><th>Due</th><th>Registration</th><th>Customer</th><th>Phone</th><th>Consent</th><th>Status</th><th></th></tr></thead><tbody>' +
+      '<section class="table-panel purchasing-panel"><div class="table-tools"><strong>Service reminders</strong><span class="purchase-subline">WhatsApp reminders are sent 3 days before the due date at 09:00 when customer consent is recorded.</span></div><div class="table-wrap"><table><thead><tr><th>Due</th><th>Registration</th><th>Customer</th><th>Phone</th><th>Consent</th><th>Status</th><th>WhatsApp</th><th></th></tr></thead><tbody>' +
       (data.reminders.length ? data.reminders.map(function (reminder) {
         const due = reminder.dueAt ? dateLabel(reminder.dueAt) : "Mileage " + Number(reminder.dueMileage).toLocaleString("en-LK") + " km";
-        return '<tr><td>' + due + '</td><td>' + escapeHtml(reminder.registration) + '</td><td>' + escapeHtml(reminder.customer) + '</td><td>' + escapeHtml(reminder.phone) + '</td><td>' + (reminder.consent ? "Yes" : "No") + '</td><td>' + escapeHtml(reminder.status) + '</td><td>' + (reminder.status === "Pending" ? '<button class="row-action" data-action="complete-service-reminder" data-id="' + escapeHtml(reminder.id) + '">Mark handled</button>' : "") + '</td></tr>';
-      }).join("") : '<tr><td colspan="7"><div class="empty-state">No service reminders yet.</div></td></tr>') +
+        const delivery = reminder.reminderSent ? "Sent" : reminder.whatsappLastError ? "Failed" : reminder.consent && reminder.dueAt ? "Not sent" : "Not scheduled";
+        const deliveryTitle = reminder.whatsappLastError ? ' title="' + escapeHtml(reminder.whatsappLastError) + '"' : "";
+        return '<tr><td>' + due + '</td><td>' + escapeHtml(reminder.registration) + '</td><td>' + escapeHtml(reminder.customer) + '</td><td>' + escapeHtml(reminder.phone) + '</td><td>' + (reminder.consent ? "Yes" : "No") + '</td><td>' + escapeHtml(reminder.status) + '</td><td' + deliveryTitle + '>' + delivery + '</td><td>' + (reminder.status === "Pending" ? '<button class="row-action" data-action="complete-service-reminder" data-id="' + escapeHtml(reminder.id) + '">Mark handled</button>' : "") + '</td></tr>';
+      }).join("") : '<tr><td colspan="8"><div class="empty-state">No service reminders yet.</div></td></tr>') +
       '</tbody></table></div></section>';
   }
 
@@ -944,10 +1034,10 @@
     }
   }
 
-  async function serviceRequest(path, body) {
+  async function serviceRequest(path, body, method) {
     const token = localStorage.getItem("torquedesk-token");
     const response = await fetch(path, {
-      method: body === undefined ? "GET" : "POST",
+      method: method || (body === undefined ? "GET" : "POST"),
       headers: body === undefined ? { "Authorization": "Bearer " + token } : {
         "Authorization": "Bearer " + token, "Content-Type": "application/json"
       },
@@ -1215,11 +1305,10 @@
     }
   }
 
-  async function purchasingRequest(path, body) {
+  async function purchasingRequest(path, body, method) {
     const token = localStorage.getItem("torquedesk-token");
-    const options = { headers: { "Authorization": "Bearer " + token } };
+    const options = { method: method || (body === undefined ? "GET" : "POST"), headers: { "Authorization": "Bearer " + token } };
     if (body !== undefined) {
-      options.method = "POST";
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
@@ -1240,6 +1329,57 @@
     } finally {
       state.purchasingLoading = false;
       if (state.view === "purchasing") render();
+    }
+  }
+
+  async function addLowStockToPurchasing(productId) {
+    try {
+      const result = await purchasingRequest("/api/purchasing/reorder-queue", { productId });
+      state.view = "purchasing";
+      render();
+      showToast(result.added ? "Part added to the client order list." : "Part is already in the client order list.");
+      await loadPurchasing();
+    } catch (error) {
+      console.error("Could not add low-stock part to Purchasing.", error);
+      showToast("Could not add part to Purchasing: " + error.message);
+    }
+  }
+
+  async function printLowStockOrderList() {
+    if (!(state.purchasing && state.purchasing.grnQueue.length)) {
+      showToast("Add at least one low-stock part to the client order list first.");
+      return;
+    }
+    const printWindow = openPrintWindow("Client stock order list", "a4", "");
+    if (!printWindow) {
+      showToast("Allow pop-ups to print or save the client order list as a PDF.");
+      return;
+    }
+    printWindow.opener = null;
+    try {
+      const data = await purchasingRequest("/api/purchasing");
+      state.purchasing = data;
+      const items = data.grnQueue || [];
+      if (!items.length) {
+        if (typeof printWindow.close === "function") printWindow.close();
+        showToast("The client order list is empty. Add low-stock parts first.");
+        return;
+      }
+      const rows = items.map(function (item) {
+        return "<tr><td>" + escapeHtml(item.sku) + "</td><td>" + escapeHtml(item.name) +
+          '</td><td class="number">' + Number(item.stock).toLocaleString("en-LK") + "</td></tr>";
+      }).join("");
+      const date = new Date().toLocaleDateString("en-LK");
+      printWindow.document.write('<!doctype html><html><head><meta charset="utf-8"><title>Client stock order list - ' +
+        escapeHtml(date) + '</title><style>@page{size:A4;margin:16mm}*{box-sizing:border-box}body{margin:0;color:#242832;font:12px Arial,sans-serif}header{border-bottom:2px solid #333;padding-bottom:14px}h1{margin:0 0 6px;font-size:24px}.muted{color:#626875;font-size:10px;line-height:1.55}.order-id{text-align:right;margin-top:8px;font-size:11px}table{width:100%;margin-top:24px;border-collapse:collapse;font-size:11px}th,td{padding:10px 8px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}th{background:#f1f2f4;font-size:9px;text-transform:uppercase}.number{text-align:right}.foot{margin-top:28px;padding-top:12px;border-top:1px solid #bbb;color:#626875;font-size:10px}@media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}}</style></head><body><header><h1>Client stock order list</h1><div class="muted">TorqueDesk · Prepared ' +
+        escapeHtml(date) + '</div><div class="order-id">Please review current stock and advise the quantities to order.</div></header><table><thead><tr><th>Part code</th><th>Part name</th><th class="number">Current stock</th></tr></thead><tbody>' +
+        rows + '</tbody></table><footer class="foot">Order quantities are to be confirmed by the client.</footer></body></html>');
+      printWindow.document.close();
+      setTimeout(function () { printWindow.focus(); printWindow.print(); }, 250);
+    } catch (error) {
+      if (typeof printWindow.close === "function") printWindow.close();
+      console.error("Could not prepare the client stock order list.", error);
+      showToast("Could not prepare the client order list: " + error.message);
     }
   }
 
@@ -1590,9 +1730,9 @@
 
   function render() {
     const root = document.getElementById("view-root");
-    const views = { dashboard: dashboardView, inventory: inventoryView, pos: posView, billing: billingView, jobs: jobsView, service: serviceView, purchasing: purchasingView, reports: reportsView, users: usersView };
+    const views = { dashboard: dashboardView, inventory: inventoryView, pos: posView, billing: billingView, jobs: jobsView, service: serviceView, purchasing: purchasingView, reports: reportsView, users: usersView, "audit-log": auditLogView };
     const roleViews = {
-      owner: ["dashboard", "inventory", "pos", "billing", "jobs", "service", "purchasing", "reports", "users"],
+      owner: ["dashboard", "inventory", "pos", "billing", "jobs", "service", "purchasing", "reports", "users", "audit-log"],
       cashier: ["dashboard", "pos", "billing"],
       storekeeper: ["dashboard", "inventory", "purchasing"],
       supervisor: ["dashboard", "jobs", "service"],
@@ -1602,7 +1742,7 @@
     const allowedViews = localDemo ? roleViews.owner : state.currentUser ? roleViews[state.currentUser.role] || ["dashboard"] : ["dashboard"];
     if (allowedViews.indexOf(state.view) < 0) state.view = allowedViews[0];
     root.innerHTML = views[state.view]();
-    document.getElementById("breadcrumb-current").textContent = { dashboard: "Overview", inventory: "Inventory", pos: "Point of sale", billing: "Billing & cash", jobs: "Service jobs", service: "Vehicles & claims", purchasing: "Purchasing", reports: "Reports", users: "Staff & access" }[state.view];
+    document.getElementById("breadcrumb-current").textContent = { dashboard: "Overview", inventory: "Inventory", pos: "Point of sale", billing: "Billing & cash", jobs: "Service jobs", service: "Vehicles & claims", purchasing: "Purchasing", reports: "Reports", users: "Staff & access", "audit-log": "Audit log" }[state.view];
     document.querySelectorAll(".nav-item").forEach(function (item) {
       item.classList.toggle("active", item.dataset.view === state.view);
       item.classList.toggle("is-hidden", allowedViews.indexOf(item.dataset.view) < 0);
@@ -1887,7 +2027,7 @@
       event.preventDefault();
       const formData = new FormData(event.currentTarget);
       try {
-        if (await onSubmit(formData) !== false) root.innerHTML = "";
+        if (await onSubmit(formData) !== false && root.contains(modal)) root.innerHTML = "";
       } catch (error) {
         console.error("Form submission failed.", error);
         showToast("Could not save this form. " + error.message);
@@ -1911,7 +2051,7 @@
         return '<option' + (option === options.value ? " selected" : "") + '>' + escapeHtml(option) + '</option>';
       }).join("") + '</select>';
     }
-    if (options.textarea) control = '<textarea name="' + name + '" id="field-' + name + '"' + placeholder + required + maxLength + '></textarea>';
+    if (options.textarea) control = '<textarea name="' + name + '" id="field-' + name + '"' + placeholder + required + maxLength + '>' + escapeHtml(options.value || "") + '</textarea>';
     return '<div class="form-field' + full + '"><label for="field-' + name + '">' + label + '</label>' + control + (options.help ? '<small class="form-help">' + options.help + '</small>' : "") + '</div>';
   }
 
@@ -2505,13 +2645,34 @@
     });
   }
 
-  function serviceMenuFields() {
+  function jobConcernDraft(job) {
+    const savedItems = Array.isArray(job && job.estimateItems) ? job.estimateItems : [];
+    const savedNames = new Set(savedItems.map(function (item) { return item.name; }));
+    const knownNames = new Set((state.data.serviceItems || []).map(function (item) { return item.name; }));
+    savedNames.forEach(function (name) { knownNames.add(name); });
+    const parts = String(job && job.concern || "").split(" — ");
+    const nameText = parts.shift() || "";
+    const tokens = nameText.split(", ").map(function (name) { return name.trim(); }).filter(Boolean);
+    const selectedNames = tokens.filter(function (name) { return knownNames.has(name); });
+    const otherNotes = tokens.filter(function (name) { return !knownNames.has(name); });
+    const notes = [otherNotes.join(", "), parts.join(" — ")].filter(Boolean).join(" — ");
+    return { selectedNames: new Set(selectedNames), notes };
+  }
+
+  function serviceMenuFields(existingJob) {
     const items = state.data.serviceItems || [];
+    const savedItems = new Map((existingJob && existingJob.estimateItems || []).map(function (item) {
+      return [item.serviceItemId, item];
+    }));
+    const selectedNames = jobConcernDraft(existingJob).selectedNames;
     const rows = items.map(function (item) {
-      const priceIsSet = item.unitPrice != null;
+      const savedItem = savedItems.get(item.id);
+      const price = savedItem ? savedItem.unitPrice : item.unitPrice;
+      const priceIsSet = price != null;
+      const selected = Boolean(savedItem || selectedNames.has(item.name));
       const itemId = escapeHtml(item.id);
       const checkboxId = "service-item-" + itemId;
-      return '<div class="service-menu-row"><label class="service-menu-select" for="' + checkboxId + '"><input id="' + checkboxId + '" type="checkbox" name="serviceItem" value="' + itemId + '" data-service-item-id="' + itemId + '" data-price-set="' + priceIsSet + '"><span><strong>' + escapeHtml(item.name) + '</strong><small>' + (priceIsSet ? money(item.unitPrice) + " each" : "No price set · concern only") + '</small></span></label><div class="service-menu-controls"><input type="number" name="quantity-' + itemId + '" data-quantity-for="' + itemId + '" min="1" max="10000" step="1" value="1" aria-label="Quantity for ' + escapeHtml(item.name) + '" disabled></div></div>';
+      return '<div class="service-menu-row"><label class="service-menu-select" for="' + checkboxId + '"><input id="' + checkboxId + '" type="checkbox" name="serviceItem" value="' + itemId + '" data-service-item-id="' + itemId + '" data-price-set="' + priceIsSet + '"' + (savedItem ? ' data-price-override="' + savedItem.unitPrice + '"' : "") + (selected ? " checked" : "") + '><span><strong>' + escapeHtml(item.name) + '</strong><small>' + (priceIsSet ? money(price) + " each" : "No price set · concern only") + '</small></span></label><div class="service-menu-controls"><input type="number" name="quantity-' + itemId + '" data-quantity-for="' + itemId + '" min="1" max="10000" step="1" value="' + (savedItem ? savedItem.quantity : 1) + '" aria-label="Quantity for ' + escapeHtml(item.name) + '"' + (!selected || !priceIsSet ? " disabled" : "") + '></div></div>';
     }).join("");
     return '<div class="form-field full"><span class="form-label">Common concerns / estimate items</span><div class="service-menu-list">' +
       (rows || '<div class="empty-state">No service items are available. Add them from Service concerns &amp; prices.</div>') +
@@ -2525,7 +2686,10 @@
     form.querySelectorAll('input[name="serviceItem"]:checked').forEach(function (checkbox) {
       const item = (state.data.serviceItems || []).find(function (entry) { return entry.id === checkbox.value; });
       if (!item) return;
-      if (item.unitPrice == null) {
+      const unitPrice = checkbox.dataset.priceOverride == null
+        ? item.unitPrice
+        : Number(checkbox.dataset.priceOverride);
+      if (unitPrice == null) {
         lines.push('<div class="job-estimate-line"><span>' + escapeHtml(item.name) + '</span><strong>Price not set</strong></div>');
         return;
       }
@@ -2534,7 +2698,7 @@
       });
       const quantity = quantityInput ? Number(quantityInput.value) : 1;
       if (!Number.isSafeInteger(quantity) || quantity < 1) return;
-      const lineTotal = item.unitPrice * quantity;
+      const lineTotal = unitPrice * quantity;
       total += lineTotal;
       lines.push('<div class="job-estimate-line"><span>' + escapeHtml(item.name) + ' × ' + quantity + '</span><strong>' + money(lineTotal) + '</strong></div>');
     });
@@ -2553,18 +2717,22 @@
       ["Vehicle", form.elements.vehicle.value.trim()],
       ["Registration", form.elements.registration.value.trim().toUpperCase()],
       ["Odometer", Number(form.elements.odometerKm.value || 0).toLocaleString("en-LK") + " km"],
+      ["Due date", form.elements.dueDate.value],
       ["Mechanic", form.elements.mechanic.value],
       ["Supervisor", form.elements.supervisor.value]
     ];
     const services = Array.from(form.querySelectorAll('input[name="serviceItem"]:checked')).map(function (checkbox) {
       const item = (state.data.serviceItems || []).find(function (entry) { return entry.id === checkbox.value; });
       if (!item) return "";
-      if (item.unitPrice == null) return item.name + " · Price not set; excluded from estimate";
+      const unitPrice = checkbox.dataset.priceOverride == null
+        ? item.unitPrice
+        : Number(checkbox.dataset.priceOverride);
+      if (unitPrice == null) return item.name + " · Price not set; excluded from estimate";
       const quantityInput = Array.from(form.querySelectorAll("[data-quantity-for]")).find(function (input) {
         return input.dataset.quantityFor === item.id;
       });
       const quantity = quantityInput ? Number(quantityInput.value) : 1;
-      return item.name + " × " + quantity + " · " + money(item.unitPrice * quantity);
+      return item.name + " × " + quantity + " · " + money(unitPrice * quantity);
     }).filter(Boolean);
     const notes = form.elements.concern.value.trim();
     const work = services.concat(notes ? [notes] : []);
@@ -2653,15 +2821,65 @@
     ].join(""), "Done", function () {});
   }
 
-  function servicePartIssueRowHtml() {
+  function servicePartIssueRowHtml(draft, jobId) {
+    draft = draft || {};
     const options = state.data.products.filter(function (product) { return product.stock > 0; }).map(function (product) {
       const priceText = Number(product.price) > 0 ? money(product.price) : "selling price not set";
-      return '<option value="' + escapeHtml(product.id) + '"' + (Number(product.price) <= 0 ? " disabled" : "") + '>' +
+      return '<option value="' + escapeHtml(product.id) + '"' + (draft.productId === product.id ? " selected" : "") + (Number(product.price) <= 0 ? " disabled" : "") + '>' +
         escapeHtml(product.name) + ' · ' + escapeHtml(product.sku) + ' · ' + product.stock + ' in stock · ' + priceText + '</option>';
     }).join("");
-    return '<div class="purchase-line service-part-line"><select name="productId" aria-label="Part to issue" required><option value="">Choose part</option>' + options + '</select>' +
-      '<input type="number" name="quantity" min="1" max="10000" step="1" value="1" aria-label="Part quantity" required>' +
-      '<button type="button" class="row-action" data-action="remove-service-part-line" aria-label="Remove part">×</button></div>';
+    const quantity = draft.quantity == null ? 1 : draft.quantity;
+    return '<div class="service-part-line"><div class="service-part-code"><input type="text" name="partCode" value="' + escapeHtml(draft.code || "") + '" placeholder="Enter barcode or SKU" aria-label="Part barcode or SKU" autocomplete="off"><button type="button" class="button button-secondary" data-action="scan-service-part-code" data-id="' + escapeHtml(jobId) + '">Scan barcode</button></div>' +
+      '<div class="purchase-line service-part-selection"><select name="productId" aria-label="Part to issue" required><option value="">Choose part</option>' + options + '</select>' +
+      '<input type="number" name="quantity" min="1" max="10000" step="1" value="' + escapeHtml(quantity) + '" aria-label="Part quantity" required>' +
+      '<button type="button" class="row-action" data-action="remove-service-part-line" aria-label="Remove part">×</button></div></div>';
+  }
+
+  function collectServicePartDrafts(form) {
+    return Array.from(form.querySelectorAll(".service-part-line")).map(function (line) {
+      return {
+        code: line.querySelector('input[name="partCode"]').value.trim(),
+        productId: line.querySelector('select[name="productId"]').value,
+        quantity: line.querySelector('input[name="quantity"]').value
+      };
+    });
+  }
+
+  function findServicePartByCode(code) {
+    const product = findProductByCode(code);
+    if (!product) {
+      showToast("No part matches that barcode or SKU.");
+      return null;
+    }
+    if (product.stock <= 0) {
+      showToast(product.name + " is out of stock.");
+      return null;
+    }
+    if (Number(product.price) <= 0) {
+      showToast(product.name + " has no selling price set.");
+      return null;
+    }
+    return product;
+  }
+
+  function selectServicePartByCode(input, notify) {
+    const code = String(input.value || "").trim();
+    if (!code) return false;
+    const line = input.closest(".service-part-line");
+    const select = line && line.querySelector('select[name="productId"]');
+    if (!select) return false;
+    select.value = "";
+    const product = findServicePartByCode(code);
+    if (!product) return false;
+    if (!Array.from(select.options).some(function (option) {
+      return option.value === product.id && !option.disabled;
+    })) {
+      showToast("This part is not available to issue.");
+      return false;
+    }
+    select.value = product.id;
+    if (notify) showToast("Selected " + product.name + ".");
+    return true;
   }
 
   function refreshServerSnapshot() {
@@ -2676,7 +2894,7 @@
       });
   }
 
-  function serviceJobBillingModal(job) {
+  function serviceJobBillingModal(job, partDrafts) {
     if (job.status === "Pending") {
       showToast("Move the job to In Progress before issuing parts or creating its final bill.");
       return;
@@ -2691,13 +2909,27 @@
         ' · ' + money(item.unitPrice) + ' each' + (item.taxPercent ? ' · ' + item.taxPercent + '% tax' : "") +
         '</span><strong>' + money(issuedSummary.items[index].total) + '</strong></div>';
     }).join("") : '<div class="empty-state">No parts issued to this job yet.</div>';
-    const fields = '<div class="form-field full"><span class="form-label">Issued parts · ' + money(issuedTotal) + '</span><div class="job-estimate-lines">' + issuedRows + '</div></div>' +
-      '<div class="form-field full"><span class="form-label">Issue inventory parts</span><div id="service-part-lines">' + servicePartIssueRowHtml() + '</div><button type="button" class="button button-secondary" data-action="add-service-part-line">Add another part</button><small class="form-help">Stock is deducted when parts are issued. The current selling price is saved to this job.</small></div>' +
-      (job.status !== "Pending" ? '<div class="form-field full"><button type="button" class="button button-primary" data-action="create-service-invoice" data-id="' + escapeHtml(job.id) + '">Create final bill &amp; complete job</button></div>' : "");
+    const availableMechanics = ["Unassigned"].concat(MECHANIC_NAMES);
+    if (job.mechanic && !availableMechanics.includes(job.mechanic)) availableMechanics.push(job.mechanic);
+    const mechanicOptions = availableMechanics.map(function (mechanic) {
+      return '<option' + (mechanic === job.mechanic ? " selected" : "") + '>' + escapeHtml(mechanic) + '</option>';
+    }).join("");
+    const lines = Array.isArray(partDrafts) && partDrafts.length ? partDrafts : [{}];
+    const fields = (!job.invoice ? '<div class="form-field full"><button type="button" class="button button-secondary" data-action="edit-job-card" data-id="' + escapeHtml(job.id) + '">Edit job card / go back to details</button></div>' : "") +
+      (!job.invoice && job.status !== "Completed" ? '<div class="form-field full service-mechanic-assignment"><label for="service-job-mechanic">Assigned mechanic</label><div><select id="service-job-mechanic" name="mechanic">' + mechanicOptions + '</select><button type="button" class="button button-secondary" data-action="save-service-job-mechanic" data-id="' + escapeHtml(job.id) + '">Save mechanic</button></div><small class="form-help">Change the assigned mechanic while this job is in progress.</small></div>' : "") +
+      '<div class="form-field full"><span class="form-label">Issued parts · ' + money(issuedTotal) + '</span><div class="job-estimate-lines">' + issuedRows + '</div></div>' +
+      '<div class="form-field full"><span class="form-label">Issue inventory parts</span><div id="service-part-lines">' + lines.map(function (line) { return servicePartIssueRowHtml(line, job.id); }).join("") + '</div><button type="button" class="button button-secondary" data-action="add-service-part-line" data-id="' + escapeHtml(job.id) + '">Add another part</button><small class="form-help">Select by part name, or enter a barcode/SKU and press Enter. Stock is deducted when parts are issued.</small></div>' +
+      (job.status !== "Pending" ? '<div class="form-field full service-billing-actions"><div><span class="form-label">Finish this job</span><small class="form-help">Create the final bill after issuing any required parts.</small></div><button type="button" class="button button-primary" data-action="create-service-invoice" data-id="' + escapeHtml(job.id) + '">Create final bill &amp; complete job</button></div>' : "");
     openModal("Parts & final bill", job.id + " · " + job.customer + " · " + job.registration, [
       '<div class="form-field full"><div class="job-estimate-heading"><span>Estimate</span><strong>' + money(job.estimate) + '</strong></div><small class="form-help">The final bill will include issued parts and the labour/service amount you enter.</small></div>',
       fields
     ].join(""), "Issue selected parts", async function (form) {
+      const partRows = Array.from(document.querySelectorAll("#modal-form .service-part-line"));
+      for (const line of partRows) {
+        const codeInput = line.querySelector('input[name="partCode"]');
+        const select = line.querySelector('select[name="productId"]');
+        if (!select.value && codeInput.value.trim() && !selectServicePartByCode(codeInput, false)) return false;
+      }
       const productIds = form.getAll("productId");
       const quantities = form.getAll("quantity");
       const items = [];
@@ -2726,38 +2958,87 @@
       const updatedJob = state.data.jobs.find(function (item) { return item.id === job.id; });
       showToast("Parts issued and inventory updated.");
       if (updatedJob) serviceJobBillingModal(updatedJob);
+    }, { closeOnBackdrop: false });
+    const form = document.getElementById("modal-form");
+    form.addEventListener("change", function (event) {
+      if (event.target.matches('input[name="partCode"]')) selectServicePartByCode(event.target, true);
+    });
+    form.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" && event.target.matches('input[name="partCode"]')) {
+        event.preventDefault();
+        selectServicePartByCode(event.target, true);
+      }
     });
   }
 
-  function finalizeServiceInvoiceModal(job) {
+  function serviceCashConfirmationField() {
+    return '<div class="form-field full service-cash-confirmation is-hidden" id="service-cash-confirmation"><label class="checkbox-field"><input type="checkbox" name="cashReceived"><span>I confirm the cash was received from the customer.</span></label></div>';
+  }
+
+  function updateServiceCashConfirmation(form) {
+    if (!form || !form.elements.method) return;
+    const amountInput = form.elements.paymentAmount || form.elements.amount;
+    if (!amountInput) return;
+    const confirmation = form.querySelector("#service-cash-confirmation");
+    if (!confirmation) return;
+    const required = form.elements.method.value === "Cash" && Number(amountInput.value) > 0;
+    confirmation.classList.toggle("is-hidden", !required);
+    if (!required) confirmation.querySelector('input[name="cashReceived"]').checked = false;
+  }
+
+  function showServiceBankTransferDetails(amount, onConfirm, onCancel) {
+    pendingServiceBankTransfer = { onConfirm, onCancel };
+    showBankTransferDetails({ mode: "service", amount });
+  }
+
+  function finalizeServiceInvoiceModal(job, draft) {
+    draft = draft || {};
     const partsTotal = serviceTaxTotals(job, 0).total;
     const initialSummary = serviceTaxTotals(job, Number(job.estimate || 0));
     const initialTotal = initialSummary.total;
     openModal("Create final service bill", job.id + " · parts " + money(partsTotal) + " · job will be marked completed", [
-      field("labourTotal", "Final labour / service charge (LKR)", { type: "number", min: 0, max: 100000000, step: 1, value: job.estimate || 0 }),
+      field("labourTotal", "Final labour / service charge (LKR)", { type: "number", min: 0, max: 100000000, step: 1, value: draft.labourTotal == null ? job.estimate || 0 : draft.labourTotal }),
       '<div class="form-field full" id="service-tax-preview"><span class="form-label">Subtotal before tax · ' + money(initialSummary.subtotal) + '</span><br><span class="form-help">Tax · ' + money(initialSummary.taxTotal) + ' · Total · ' + money(initialSummary.total) + '</span></div>',
-      field("paymentAmount", "Paid now (LKR)", { type: "number", min: 0, max: 100000000, step: 1, value: initialTotal, help: "Enter 0 for credit or a partial amount for part payment." }),
-      field("method", "Payment method", { options: ["Cash", "Bank transfer", "Other"] }),
-      field("note", "Payment note", { required: false, full: true })
+      field("paymentAmount", "Paid now (LKR)", { type: "number", min: 0, max: 100000000, step: 1, value: draft.paymentAmount == null ? initialTotal : draft.paymentAmount, help: "Enter 0 for credit or a partial amount for part payment." }),
+      field("method", "Payment method", { options: ["Cash", "Bank transfer", "Other"], value: draft.method || "Cash" }),
+      serviceCashConfirmationField(),
+      field("note", "Payment note", { required: false, full: true, value: draft.note || "" })
     ].join(""), "Create bill", async function (form) {
       const labourTotal = Number(form.get("labourTotal"));
       const paymentAmount = Number(form.get("paymentAmount"));
+      const method = form.get("method");
+      const note = String(form.get("note") || "").trim();
       const total = serviceTaxTotals(job, labourTotal).total;
       if (!Number.isSafeInteger(labourTotal) || labourTotal < 0 ||
           !Number.isSafeInteger(paymentAmount) || paymentAmount < 0 || paymentAmount > total) {
         showToast("Enter a valid service charge and a payment no greater than the final total.");
         return false;
       }
-      const invoice = await serviceRequest("/api/service/jobs/" + encodeURIComponent(job.id) + "/invoice", {
-        labourTotal, paymentAmount, method: form.get("method"), note: String(form.get("note") || "").trim()
-      });
-      await refreshServerSnapshot();
-      const updatedJob = state.data.jobs.find(function (item) { return item.id === job.id; });
-      showToast("Final service bill " + invoice.id + " created.");
-      if (updatedJob && updatedJob.invoice) viewServiceInvoiceModal(updatedJob.invoice, updatedJob);
-    });
+      if (paymentAmount > 0 && method === "Cash" && form.get("cashReceived") !== "on") {
+        showToast("Confirm that the cash was received before creating this bill.");
+        return false;
+      }
+      const savedValues = { labourTotal, paymentAmount, method, note };
+      const saveInvoice = async function () {
+        const invoice = await serviceRequest("/api/service/jobs/" + encodeURIComponent(job.id) + "/invoice", {
+          labourTotal, paymentAmount, method, note
+        });
+        await refreshServerSnapshot();
+        const updatedJob = state.data.jobs.find(function (item) { return item.id === job.id; });
+        showToast("Final service bill " + invoice.id + " created.");
+        if (updatedJob && updatedJob.invoice) viewServiceInvoiceModal(updatedJob.invoice, updatedJob);
+      };
+      if (paymentAmount > 0 && method === "Bank transfer") {
+        showServiceBankTransferDetails(paymentAmount, saveInvoice, function () {
+          finalizeServiceInvoiceModal(job, savedValues);
+        });
+        return false;
+      }
+      await saveInvoice();
+    }, { closeOnBackdrop: false });
     const form = document.getElementById("modal-form");
-    form.addEventListener("input", function () {
+    function updateInvoicePreview() {
+      updateServiceCashConfirmation(form);
       const paymentInput = form.elements.paymentAmount;
       const previousTotal = Number(paymentInput.max);
       const oldValue = Number(paymentInput.value);
@@ -2770,7 +3051,11 @@
       document.getElementById("service-tax-preview").innerHTML =
         '<span class="form-label">Subtotal before tax · ' + money(summary.subtotal) + '</span><br><span class="form-help">Tax · ' +
         money(summary.taxTotal) + ' · Total · ' + money(summary.total) + '</span>';
-    });
+      updateServiceCashConfirmation(form);
+    }
+    form.addEventListener("input", updateInvoicePreview);
+    form.addEventListener("change", updateInvoicePreview);
+    updateInvoicePreview();
   }
 
   function viewServiceInvoiceModal(invoice, job) {
@@ -2789,53 +3074,74 @@
     ].join(""), "Done", function () {});
   }
 
-  function addJobModal() {
+  function addJobModal(existingJob) {
+    const editing = Boolean(existingJob);
     const mechanics = ["Unassigned"].concat(MECHANIC_NAMES);
+    if (existingJob && existingJob.mechanic && !mechanics.includes(existingJob.mechanic)) mechanics.push(existingJob.mechanic);
+    const dueDate = new Date(existingJob ? existingJob.dueAt : Date.now() + day);
+    const dueDateValue = dueDate.getFullYear() + "-" + String(dueDate.getMonth() + 1).padStart(2, "0") +
+      "-" + String(dueDate.getDate()).padStart(2, "0");
+    const concernDraft = jobConcernDraft(existingJob);
     const jobFields = [
       '<fieldset class="job-wizard-step" data-job-step="1" aria-label="Step 1: Customer and vehicle" tabindex="-1"><div class="job-wizard-progress"><span>STEP 1 OF 3</span><strong>Customer &amp; vehicle</strong></div>',
-      field("customer", "Customer name"),
-      field("phone", "Phone number", { type: "tel" }),
-      field("vehicle", "Vehicle make & model"),
-      field("registration", "Registration number"),
-      field("odometerKm", "Current odometer (km)", { type: "number", min: 0, max: 2000000, step: 1, value: 0 }),
+      field("customer", "Customer name", { value: existingJob && existingJob.customer }),
+      field("phone", "Phone number", { type: "tel", value: existingJob && existingJob.phone }),
+      field("vehicle", "Vehicle make & model", { value: existingJob && existingJob.vehicle }),
+      field("registration", "Registration number", { value: existingJob && existingJob.registration }),
+      field("odometerKm", "Current odometer (km)", { type: "number", min: 0, max: 2000000, step: 1, value: existingJob ? existingJob.odometerKm : 0 }),
+      field("dueDate", "Expected delivery date", { type: "date", value: dueDateValue }),
       '<div class="job-wizard-actions"><span id="job-customer-validation" role="status" aria-live="polite">Enter the customer and vehicle details to continue.</span><button type="button" class="button button-primary" data-job-wizard-action="next">Continue</button></div></fieldset>',
       '<fieldset class="job-wizard-step" data-job-step="2" aria-label="Step 2: Work details" tabindex="-1" hidden disabled><div class="job-wizard-progress"><span>STEP 2 OF 3</span><strong>Mechanic &amp; work</strong></div>',
-      field("mechanic", "Assign mechanic", { options: mechanics }),
-      field("supervisor", "Supervisor", { value: DEFAULT_SUPERVISOR, readOnly: true }),
-      serviceMenuFields(),
-      field("concern", "Additional customer concern / notes", { textarea: true, full: true, required: false, maxLength: 1000, placeholder: "Add details that are not in the service menu." }),
+      field("mechanic", "Assign mechanic", { options: mechanics, value: existingJob && existingJob.mechanic }),
+      field("supervisor", "Supervisor", { value: existingJob && existingJob.supervisor || DEFAULT_SUPERVISOR, maxLength: 500 }),
+      serviceMenuFields(existingJob),
+      field("concern", "Additional customer concern / notes", { textarea: true, full: true, required: false, maxLength: 1000, value: concernDraft.notes, placeholder: "Add details that are not in the service menu." }),
       '<div class="job-wizard-actions"><button type="button" class="button button-secondary" data-job-wizard-action="back">Back</button><span>Select a concern or describe the customer’s concern.</span><button type="button" class="button button-primary" data-job-wizard-action="next">Review job card</button></div></fieldset>',
       '<fieldset class="job-wizard-step" data-job-step="3" aria-label="Step 3: Review job card" tabindex="-1" hidden disabled><div class="job-wizard-progress"><span>STEP 3 OF 3</span><strong>Review &amp; create</strong></div><p class="job-wizard-help">Check the details and estimate. Use Back if anything needs changing.</p><div id="job-wizard-review" class="job-wizard-review"></div><div class="job-wizard-actions"><button type="button" class="button button-secondary" data-job-wizard-action="back">Back to work details</button></div></fieldset>'
     ].join("");
-    openModal("Create job card", "Follow three short steps to check in the vehicle and prepare its estimate.", jobFields, "Create job card", function (form) {
+    openModal(editing ? "Edit job card" : "Create job card",
+      editing ? "Update the check-in, mechanic, work estimate or delivery date." : "Follow three short steps to check in the vehicle and prepare its estimate.",
+      jobFields, editing ? "Save job card" : "Create job card", async function (form) {
       const values = Object.fromEntries(form.entries());
       const selectedItems = [];
       const selectedNames = [];
+      const savedItems = new Map((existingJob && existingJob.estimateItems || []).map(function (item) {
+        return [item.serviceItemId, item];
+      }));
       let estimate = 0;
-      for (const serviceItemId of form.getAll("serviceItem")) {
+      for (const checkbox of document.querySelectorAll('#modal-form input[name="serviceItem"]:checked')) {
+        const serviceItemId = checkbox.value;
         const item = (state.data.serviceItems || []).find(function (entry) { return entry.id === serviceItemId; });
         if (!item) {
           showToast("A selected service concern is no longer available.");
           return false;
         }
-        selectedNames.push(item.name);
-        if (item.unitPrice == null) continue;
+        const savedItem = savedItems.get(serviceItemId);
+        const unitPrice = checkbox.dataset.priceOverride == null
+          ? item.unitPrice
+          : Number(checkbox.dataset.priceOverride);
+        selectedNames.push(savedItem ? savedItem.name : item.name);
+        if (unitPrice == null) continue;
         const quantity = Number(form.get("quantity-" + serviceItemId));
         if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) {
           showToast("Choose valid whole-number quantities for priced service items.");
           return false;
         }
-        estimate += item.unitPrice * quantity;
+        estimate += unitPrice * quantity;
         if (!Number.isSafeInteger(estimate) || estimate > 100_000_000) {
           showToast("The estimated bill exceeds the allowed amount.");
           return false;
         }
         selectedItems.push({
           serviceItemId: item.id,
-          name: item.name,
+          name: savedItem ? savedItem.name : item.name,
           quantity: quantity,
-          unitPrice: item.unitPrice
+          unitPrice: unitPrice
         });
+      }
+      if (selectedItems.length > 20) {
+        showToast("Choose no more than 20 priced estimate items.");
+        return false;
       }
       const customerNotes = String(values.concern || "").trim();
       if (!selectedNames.length && !customerNotes) {
@@ -2846,8 +3152,12 @@
       const concern = selectedNames.length && customerNotes
         ? selectedNamesText + " — " + customerNotes
         : selectedNamesText || customerNotes;
-      const job = {
-        id: "J-" + Date.now().toString(36).toUpperCase() + "-" + Math.random().toString(36).slice(2, 6).toUpperCase(),
+      const dueAt = new Date(values.dueDate + "T23:59:59").getTime();
+      if (!Number.isSafeInteger(dueAt)) {
+        showToast("Choose a valid expected delivery date.");
+        return false;
+      }
+      const jobFields = {
         customer: values.customer.trim(),
         phone: values.phone.trim(),
         vehicle: values.vehicle.trim(),
@@ -2856,12 +3166,31 @@
         concern: concern,
         mechanic: values.mechanic,
         supervisor: values.supervisor.trim(),
-        status: "Pending",
         estimate: estimate,
         estimateItems: selectedItems,
-        createdAt: Date.now(),
-        dueAt: Date.now() + day
+        dueAt: dueAt
       };
+      if (editing) {
+        if (!window.confirm("Save these job card changes? Select Cancel to continue editing.")) return false;
+        try {
+          await serviceRequest("/api/service/jobs/" + encodeURIComponent(existingJob.id) + "/edit", jobFields);
+        } catch (error) {
+          console.error("Could not update service job.", error);
+          showToast("Could not update job card: " + error.message);
+          return false;
+        }
+        Object.assign(existingJob, jobFields);
+        saveData();
+        render();
+        showToast("Job card updated.");
+        return;
+      }
+      if (!window.confirm("Create this job card now? Select Cancel to review the details before saving.")) return false;
+      const job = Object.assign({
+        id: "J-" + Date.now().toString(36).toUpperCase() + "-" + Math.random().toString(36).slice(2, 6).toUpperCase(),
+        status: "Pending",
+        createdAt: Date.now()
+      }, jobFields);
       state.data.jobs.unshift(job);
       state.data.outbox.push(createSyncEvent("job.create", job));
       saveData();
@@ -2987,6 +3316,24 @@
     }
   }
 
+  function deleteJobCardModal(job) {
+    openModal("Delete job card?", job.id + " · " + job.customer + " · " + job.registration, [
+      '<p class="audit-delete-warning">This job will be hidden from active screens, but its record and audit history will be retained. Jobs with issued parts or a final bill cannot be deleted.</p>'
+    ].join(""), "Delete job card", async function () {
+      try {
+        await serviceRequest("/api/service/jobs/" + encodeURIComponent(job.id), undefined, "DELETE");
+      } catch (error) {
+        console.error("Could not delete service job.", error);
+        showToast("Could not delete job card: " + error.message);
+        return false;
+      }
+      state.data.jobs = state.data.jobs.filter(function (item) { return item.id !== job.id; });
+      saveData();
+      render();
+      showToast("Job card deleted. The action is recorded in the audit log.");
+    }, { closeOnBackdrop: false });
+  }
+
   function addToCart(product) {
     if (product.stock < 1) {
       showToast("This part is out of stock.");
@@ -3042,23 +3389,35 @@
     }
   }
 
-  function showBankTransferDetails() {
+  function showBankTransferDetails(options) {
+    options = options || {};
+    const servicePayment = options.mode === "service";
     const root = document.getElementById("modal-root");
-    const amount = Number(document.getElementById("payment-amount").value);
+    const amount = servicePayment ? Number(options.amount) : Number(document.getElementById("payment-amount").value);
     const configurationMessage = bankTransferDetails.configured
-      ? '<div class="bank-transfer-warning bank-transfer-ready"><strong>Transfer to this account</strong><span>Confirm the sale only after checking that the transfer was received.</span></div>'
+      ? '<div class="bank-transfer-warning bank-transfer-ready"><strong>Transfer to this account</strong><span>' + (servicePayment ? "Save the service payment only after checking that the transfer was received." : "Confirm the sale only after checking that the transfer was received.") + '</span></div>'
       : '<div class="bank-transfer-warning"><strong>Bank details are not configured</strong><span>Ask the owner to add the bank account details in Railway Variables before accepting a transfer.</span></div>';
     const accountNumber = bankTransferDetails.configured
       ? formatBankAccountNumber(bankTransferDetails.accountNumber)
       : "Not configured";
     const confirmDisabled = bankTransferDetails.configured ? "" : " disabled aria-disabled=\"true\"";
-    root.innerHTML = '<div class="modal-backdrop bank-transfer-backdrop"><section class="modal bank-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="bank-transfer-title" tabindex="-1"><div class="modal-heading"><div><h2 id="bank-transfer-title">Bank transfer details</h2><p>Review the account details before completing this sale.</p></div><button class="close-modal" type="button" data-action="bank-transfer-request-close" aria-label="Close bank details">×</button></div>' +
+    const closeAction = servicePayment ? "service-bank-transfer-back" : "bank-transfer-request-close";
+    const title = servicePayment ? "Bank transfer for service bill" : "Bank transfer details";
+    const description = servicePayment ? "Verify the transfer, then confirm to save this service payment." : "Review the account details before completing this sale.";
+    const accountAmount = servicePayment
+      ? '<div class="bank-transfer-amount"><span>Payment to verify</span><strong>' + money(amount) + '</strong></div>'
+      : "";
+    const serviceBack = servicePayment ? "Back to service bill" : "Close";
+    const confirmLabel = servicePayment ? "Confirm transfer &amp; save payment" : "Confirm sale";
+    const confirmAction = servicePayment ? "service-bank-transfer-confirm" : "bank-transfer-confirm-sale";
+    root.innerHTML = '<div class="modal-backdrop bank-transfer-backdrop"><section class="modal bank-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="bank-transfer-title" tabindex="-1"><div class="modal-heading"><div><h2 id="bank-transfer-title">' + title + '</h2><p>' + description + '</p></div><button class="close-modal" type="button" data-action="' + closeAction + '" aria-label="' + serviceBack + '">×</button></div>' +
+      accountAmount +
       configurationMessage + '<dl class="bank-transfer-details"><div><dt>Bank</dt><dd>' + escapeHtml(bankTransferDetails.bankName || "Not configured") + '</dd></div><div><dt>Account name</dt><dd>' + escapeHtml(bankTransferDetails.accountName || "Not configured") + '</dd></div><div><dt>Branch</dt><dd>' + escapeHtml(bankTransferDetails.branch || "Not configured") + '</dd></div></dl>' +
       '<div class="bank-account-highlight"><div><span>ACCOUNT NUMBER</span><strong>' + escapeHtml(accountNumber) + '</strong></div><button class="button button-secondary" type="button" data-action="copy-bank-account-number"' + (bankTransferDetails.configured ? "" : " disabled") + '>Copy number</button></div>' +
       '<p class="bank-transfer-note">This app does not verify bank payments automatically. Check the bank account before recording money as received.</p>' +
       (amount > 0 ? '<label class="bank-transfer-confirm"><input id="bank-transfer-received" type="checkbox"><span>I have verified that the transfer was received.</span></label>' : "") +
-      '<div class="bank-transfer-close-confirm is-hidden" id="bank-transfer-close-confirm"><strong>Close without completing this sale?</strong><span>Your current bill will stay open.</span><div><button class="button button-secondary" type="button" data-action="bank-transfer-keep-open">Keep details open</button><button class="button button-secondary" type="button" data-action="bank-transfer-close">Close details</button></div></div>' +
-      '<div class="modal-actions"><button class="button button-secondary" type="button" data-action="bank-transfer-request-close">Close</button><button class="button button-primary" type="button" data-action="bank-transfer-confirm-sale"' + confirmDisabled + '>Confirm sale</button></div></section></div>';
+      (servicePayment ? "" : '<div class="bank-transfer-close-confirm is-hidden" id="bank-transfer-close-confirm"><strong>Close without completing this sale?</strong><span>Your current bill will stay open.</span><div><button class="button button-secondary" type="button" data-action="bank-transfer-keep-open">Keep details open</button><button class="button button-secondary" type="button" data-action="bank-transfer-close">Close details</button></div></div>') +
+      '<div class="modal-actions"><button class="button button-secondary" type="button" data-action="' + closeAction + '">' + serviceBack + '</button><button class="button button-primary" type="button" data-action="' + confirmAction + '"' + confirmDisabled + '>' + confirmLabel + '</button></div></section></div>';
     root.querySelector(".bank-transfer-modal").focus();
   }
 
@@ -3161,9 +3520,15 @@
       "adjust-stock": ["owner", "storekeeper"],
       "add-job": ["owner", "supervisor"],
       "manage-service-items": ["owner", "supervisor"],
+      "edit-job-card": ["owner", "supervisor"],
+      "delete-job-card": ["owner", "supervisor"],
+      "refresh-audit-log": ["owner"],
+      "clear-audit-filters": ["owner"],
       "service-job-billing": ["owner", "supervisor"],
       "add-service-part-line": ["owner", "supervisor"],
       "remove-service-part-line": ["owner", "supervisor"],
+      "scan-service-part-code": ["owner", "supervisor"],
+      "save-service-job-mechanic": ["owner", "supervisor"],
       "create-service-invoice": ["owner", "supervisor"],
       "view-service-invoice": ["owner", "supervisor"],
       "print-service-invoice": ["owner", "cashier", "supervisor"],
@@ -3181,6 +3546,9 @@
       "edit-supplier-lead-time": ["owner", "storekeeper"],
       "create-purchase-order": ["owner", "storekeeper"],
       "create-reorder-draft": ["owner", "storekeeper"],
+      "add-low-stock-to-purchasing": ["owner", "storekeeper"],
+      "remove-grn-queue-item": ["owner", "storekeeper"],
+      "print-low-stock-order-list": ["owner", "storekeeper"],
       "approve-reorder-purchase-order": ["owner"],
       "discard-reorder-purchase-order": ["owner"],
       "add-purchase-order-line": ["owner", "storekeeper"],
@@ -3231,6 +3599,28 @@
       return;
     }
     if (action === "manage-service-items") { manageServiceItems(); return; }
+    if (action === "edit-job-card") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      if (job && !job.invoice) addJobModal(job);
+      return;
+    }
+    if (action === "delete-job-card") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      if (!job || job.invoice || (job.issuedParts || []).length) {
+        showToast("Only jobs without issued parts or a final bill can be deleted.");
+        return;
+      }
+      deleteJobCardModal(job);
+      return;
+    }
+    if (action === "refresh-audit-log") { loadAuditLog(); return; }
+    if (action === "clear-audit-filters") {
+      state.auditSearch = "";
+      state.auditFrom = "";
+      state.auditTo = "";
+      loadAuditLog();
+      return;
+    }
     if (action === "view-job-estimate") {
       const job = state.data.jobs.find(function (item) { return item.id === id; });
       if (job) viewJobEstimateModal(job);
@@ -3239,6 +3629,38 @@
     if (action === "service-job-billing") {
       const job = state.data.jobs.find(function (item) { return item.id === id; });
       if (job) serviceJobBillingModal(job);
+      return;
+    }
+    if (action === "save-service-job-mechanic") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      const form = document.getElementById("modal-form");
+      if (!job || !form || job.status !== "In Progress" || job.invoice) {
+        showToast("Mechanic assignment can only be changed while the job is in progress and not yet invoiced.");
+        return;
+      }
+      const mechanic = String(form.elements.mechanic.value || "").trim();
+      if (!["Unassigned"].concat(MECHANIC_NAMES).includes(mechanic)) {
+        showToast("Choose a valid mechanic.");
+        return;
+      }
+      if (mechanic === job.mechanic) {
+        showToast("That mechanic is already assigned.");
+        return;
+      }
+      const partDrafts = collectServicePartDrafts(form);
+      const previousMechanic = job.mechanic;
+      const event = createSyncEvent("job.mechanic", { id: job.id, mechanic });
+      job.mechanic = mechanic;
+      state.data.outbox.push(event);
+      if (!saveData()) {
+        job.mechanic = previousMechanic;
+        state.data.outbox.pop();
+        return;
+      }
+      render();
+      serviceJobBillingModal(job, partDrafts);
+      showToast("Assigned mechanic updated to " + mechanic + ".");
+      syncOutbox();
       return;
     }
     if (action === "create-service-invoice") {
@@ -3268,7 +3690,26 @@
     }
     if (action === "add-service-part-line") {
       const lines = document.getElementById("service-part-lines");
-      if (lines) lines.insertAdjacentHTML("beforeend", servicePartIssueRowHtml());
+      if (lines) lines.insertAdjacentHTML("beforeend", servicePartIssueRowHtml(null, id));
+      return;
+    }
+    if (action === "scan-service-part-code") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      const form = document.getElementById("modal-form");
+      const line = target.closest(".service-part-line");
+      if (!job || !form || !line) return;
+      const lines = Array.from(form.querySelectorAll(".service-part-line"));
+      const partDrafts = collectServicePartDrafts(form);
+      const lineIndex = lines.indexOf(line);
+      startBarcodeScanner(function (code) {
+        const product = findServicePartByCode(code);
+        partDrafts[lineIndex].code = code;
+        partDrafts[lineIndex].productId = product ? product.id : "";
+        serviceJobBillingModal(job, partDrafts);
+        if (product) showToast("Selected " + product.name + ".");
+      }, function () {
+        serviceJobBillingModal(job, partDrafts);
+      });
       return;
     }
     if (action === "remove-service-part-line") {
@@ -3285,6 +3726,20 @@
     }
     if (action === "create-purchase-order") { createPurchaseOrderModal(); return; }
     if (action === "create-reorder-draft") { createReorderDraftModal(id); return; }
+    if (action === "add-low-stock-to-purchasing") { addLowStockToPurchasing(id); return; }
+    if (action === "print-low-stock-order-list") { printLowStockOrderList(); return; }
+    if (action === "remove-grn-queue-item") {
+      purchasingRequest("/api/purchasing/reorder-queue/" + encodeURIComponent(id), undefined, "DELETE")
+        .then(async function () {
+          await loadPurchasing();
+          showToast("Part removed from the client order list.");
+        })
+        .catch(function (error) {
+          console.error("Could not remove part from client order list.", error);
+          showToast("Could not remove part: " + error.message);
+        });
+      return;
+    }
     if (action === "approve-reorder-purchase-order") {
       const order = state.purchasing && state.purchasing.orders.find(function (item) { return item.id === id; });
       if (order && order.isDraft) approveReorderPurchaseOrderModal(order);
@@ -3448,8 +3903,43 @@
       document.getElementById("modal-root").innerHTML = "";
       return;
     }
+    if (action === "service-bank-transfer-back") {
+      const pending = pendingServiceBankTransfer;
+      pendingServiceBankTransfer = null;
+      if (pending) pending.onCancel();
+      else document.getElementById("modal-root").innerHTML = "";
+      return;
+    }
     if (action === "copy-bank-account-number") {
       copyBankAccountNumber();
+      return;
+    }
+    if (action === "service-bank-transfer-confirm") {
+      if (!bankTransferDetails.configured) {
+        showToast("Bank details are not configured. Ask the owner.");
+        return;
+      }
+      const received = document.getElementById("bank-transfer-received");
+      if (!received || !received.checked) {
+        showToast("Verify that the bank transfer was received before saving this payment.");
+        return;
+      }
+      const pending = pendingServiceBankTransfer;
+      if (!pending) {
+        showToast("The service payment form has expired. Reopen it and try again.");
+        document.getElementById("modal-root").innerHTML = "";
+        return;
+      }
+      const bankModal = target.closest(".bank-transfer-modal");
+      target.disabled = true;
+      Promise.resolve().then(function () { return pending.onConfirm(); }).then(function () {
+        if (pendingServiceBankTransfer === pending) pendingServiceBankTransfer = null;
+        if (bankModal && bankModal.isConnected) document.getElementById("modal-root").innerHTML = "";
+      }).catch(function (error) {
+        console.error("Could not save the verified service bank transfer.", error);
+        showToast("Could not save the service payment. " + error.message);
+        target.disabled = false;
+      });
       return;
     }
     if (action === "bank-transfer-confirm-sale") {
@@ -3483,12 +3973,16 @@
     if (action === "advance-job") {
       const job = state.data.jobs.find(function (item) { return item.id === id; });
       if (job) {
+        if (job.status !== "Pending") {
+          showToast("A job is completed only when its final bill is created.");
+          return;
+        }
         if (state.currentUser && state.currentUser.role === "mechanic" &&
             job.mechanic.toLowerCase() !== state.currentUser.displayName.toLowerCase()) {
           showToast("Mechanics can update only their assigned jobs.");
           return;
         }
-        job.status = job.status === "Pending" ? "In Progress" : job.status === "In Progress" ? "Completed" : job.status;
+        job.status = "In Progress";
         state.data.outbox.push(createSyncEvent("job.status", { id: job.id, status: job.status }));
         saveData();
         render();
@@ -3521,6 +4015,7 @@
       if (state.view === "purchasing") loadPurchasing();
       if (state.view === "billing") loadBilling();
       if (state.view === "service") loadService();
+      if (state.view === "audit-log") loadAuditLog();
       if (state.view === "reports") {
         loadReports();
         loadBackupRuns();
@@ -3535,6 +4030,15 @@
   });
 
   document.addEventListener("submit", function (event) {
+    if (event.target.id === "audit-log-filter") {
+      event.preventDefault();
+      const form = event.target;
+      state.auditSearch = String(form.elements.search.value || "").trim();
+      state.auditFrom = form.elements.from.value;
+      state.auditTo = form.elements.to.value;
+      loadAuditLog();
+      return;
+    }
     if (event.target.id === "billing-search-form") {
       event.preventDefault();
       const input = document.getElementById("billing-search");

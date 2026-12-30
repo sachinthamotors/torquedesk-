@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { createAppServer, initializeDatabase } from "../server.mjs";
+import {
+  normalizeSriLankanWhatsAppPhone,
+  sendDueWhatsAppServiceReminders
+} from "../whatsapp-reminders.mjs";
 import "../tax-rules.js";
 
 const { calculateTaxLines, allocateReturnedAmount } = globalThis.TorqueDeskTax;
@@ -14,11 +18,13 @@ let temporaryDirectory;
 let app;
 let baseUrl;
 let ownerToken;
+let testDatabasePath;
 
 test.before(async () => {
   temporaryDirectory = await mkdtemp(join(tmpdir(), "torquedesk-"));
+  testDatabasePath = join(temporaryDirectory, "test.sqlite3");
   app = createAppServer({
-    dbPath: join(temporaryDirectory, "test.sqlite3"),
+    dbPath: testDatabasePath,
     adminPassword: OWNER_PASSWORD,
     bankTransferDetails: {
       bankName: "Test National Bank",
@@ -94,7 +100,7 @@ test("sync is authenticated", async () => {
   assert.equal(result.status, 401);
 });
 
-test("bootstrap returns configured bank-transfer details to owner and cashier sessions", async () => {
+test("bootstrap returns configured bank-transfer details to billing-capable sessions", async () => {
   const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
   const expected = {
     bankName: "Test National Bank",
@@ -118,6 +124,20 @@ test("bootstrap returns configured bank-transfer details to owner and cashier se
   });
   const cashierBootstrap = await request("GET", "/api/bootstrap", undefined, login.body.token);
   assert.deepEqual(cashierBootstrap.body.bankTransferDetails, expected);
+
+  const supervisor = await request("POST", "/api/users", {
+    username: "bank-details-supervisor",
+    displayName: "Bank Details Supervisor",
+    role: "supervisor",
+    password: "bank-details-supervisor-password"
+  }, ownerToken);
+  assert.equal(supervisor.status, 201);
+  const supervisorLogin = await request("POST", "/api/login", {
+    username: "bank-details-supervisor",
+    password: "bank-details-supervisor-password"
+  });
+  const supervisorBootstrap = await request("GET", "/api/bootstrap", undefined, supervisorLogin.body.token);
+  assert.deepEqual(supervisorBootstrap.body.bankTransferDetails, expected);
 });
 
 test("tax calculations preserve inclusive, exclusive and disabled totals", () => {
@@ -224,7 +244,8 @@ test("startup adds a supervisor field to existing job cards", () => {
       created_by INTEGER NOT NULL REFERENCES users(id)
     );
     INSERT INTO jobs VALUES
-      ('legacy-job','Customer','0770000000','TVS Test','WP OLD 123','Service','Mechanic','Pending',0,1,2,1);
+      ('legacy-job','Customer','0770000000','TVS Test','WP OLD 123','Service','Mechanic','Pending',0,1,2,1),
+      ('legacy-completed-job','Customer','0770000001','TVS Test','WP OLD 124','Service','Mechanic','Completed',0,1,2,1);
   `);
   db.close();
 
@@ -232,8 +253,130 @@ test("startup adds a supervisor field to existing job cards", () => {
   const migrated = new DatabaseSync(legacyPath);
   try {
     assert.equal(migrated.prepare("SELECT supervisor FROM jobs WHERE id='legacy-job'").get().supervisor, "");
+    assert.equal(migrated.prepare("SELECT status,completed_at AS completedAt FROM jobs WHERE id='legacy-completed-job'").get().status, "In Progress");
+    assert.equal(migrated.prepare("SELECT completed_at AS completedAt FROM jobs WHERE id='legacy-completed-job'").get().completedAt, null);
   } finally {
     migrated.close();
+  }
+});
+
+test("startup adds WhatsApp delivery tracking to existing service reminders", () => {
+  const legacyPath = join(temporaryDirectory, "legacy-reminders.sqlite3");
+  const db = new DatabaseSync(legacyPath);
+  db.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+      role TEXT NOT NULL, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO users VALUES (1,'owner','Dealer Owner','owner','test-hash',1,1);
+    CREATE TABLE vehicles (
+      registration TEXT PRIMARY KEY, customer TEXT NOT NULL, phone TEXT NOT NULL,
+      make_model TEXT NOT NULL, current_mileage INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+    );
+    INSERT INTO vehicles VALUES ('WP OLD 125','Legacy Customer','0770000125','TVS Test',0,1);
+    CREATE TABLE service_reminders (
+      id TEXT PRIMARY KEY, registration TEXT NOT NULL REFERENCES vehicles(registration),
+      customer TEXT NOT NULL, phone TEXT NOT NULL, due_at INTEGER, due_mileage INTEGER,
+      consent INTEGER NOT NULL CHECK(consent IN (0,1)),
+      status TEXT NOT NULL CHECK(status IN ('Pending','Completed','Cancelled')),
+      notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, completed_at INTEGER,
+      created_by INTEGER NOT NULL REFERENCES users(id),
+      CHECK(due_at IS NOT NULL OR due_mileage IS NOT NULL)
+    );
+    INSERT INTO service_reminders VALUES
+      ('legacy-reminder','WP OLD 125','Legacy Customer','0770000125',1798761600000,NULL,1,'Pending','',1,NULL,1);
+  `);
+  db.close();
+
+  initializeDatabase(legacyPath, OWNER_PASSWORD, []);
+  const migrated = new DatabaseSync(legacyPath);
+  try {
+    const columns = new Set(migrated.prepare("PRAGMA table_info(service_reminders)").all().map(column => column.name));
+    assert.ok(columns.has("reminder_sent"));
+    assert.ok(columns.has("whatsapp_sent_at"));
+    assert.ok(columns.has("whatsapp_message_id"));
+    assert.ok(columns.has("whatsapp_last_error"));
+    assert.deepEqual({ ...migrated.prepare(`
+      SELECT reminder_sent AS reminderSent,whatsapp_sent_at AS sentAt,
+             whatsapp_message_id AS messageId,whatsapp_last_error AS lastError
+      FROM service_reminders WHERE id='legacy-reminder'
+    `).get() }, { reminderSent: 0, sentAt: null, messageId: null, lastError: null });
+  } finally {
+    migrated.close();
+  }
+});
+
+test("WhatsApp reminders send the approved template only for consented due-date records", async () => {
+  assert.equal(normalizeSriLankanWhatsAppPhone("077 123 4567"), "94771234567");
+  assert.equal(normalizeSriLankanWhatsAppPhone("+94 77 123 4568"), "94771234568");
+  assert.throws(() => normalizeSriLankanWhatsAppPhone("0112345678"), /valid Sri Lankan mobile/);
+
+  const fixedNow = Date.UTC(2026, 0, 1, 6);
+  const dueAt = Date.UTC(2026, 0, 4, 8);
+  const db = new DatabaseSync(testDatabasePath);
+  try {
+    db.prepare("INSERT INTO vehicles (registration,customer,phone,make_model,current_mileage,updated_at) VALUES (?,?,?,?,?,?)")
+      .run("WP WA 3001", "WhatsApp Customer", "0771234567", "TVS Apache", 0, fixedNow);
+    db.prepare("INSERT INTO vehicles (registration,customer,phone,make_model,current_mileage,updated_at) VALUES (?,?,?,?,?,?)")
+      .run("WP WA 3002", "No Consent Customer", "0771234568", "TVS Ntorq", 0, fixedNow);
+    const insertReminder = db.prepare(`
+      INSERT INTO service_reminders (
+        id,registration,customer,phone,due_at,consent,status,notes,created_at,created_by
+      ) VALUES (?,?,?,?,?,?,'Pending','',?,1)
+    `);
+    insertReminder.run("whatsapp-success", "WP WA 3001", "WhatsApp Customer", "0771234567", dueAt, 1, fixedNow);
+    insertReminder.run("whatsapp-failure", "WP WA 3001", "WhatsApp Customer", "0771234568", dueAt, 1, fixedNow);
+    insertReminder.run("whatsapp-no-consent", "WP WA 3002", "No Consent Customer", "0771234568", dueAt, 0, fixedNow);
+
+    const requests = [];
+    const logs = [];
+    const result = await sendDueWhatsAppServiceReminders(db, {
+      now: fixedNow,
+      env: {
+        WHATSAPP_ACCESS_TOKEN: "test-token",
+        WHATSAPP_PHONE_NUMBER_ID: "1234567890",
+        WHATSAPP_TEMPLATE_NAME: "service_reminder_template",
+        WHATSAPP_TEMPLATE_LANGUAGE: "en"
+      },
+      logger: { info: (...args) => logs.push(args), error: (...args) => logs.push(args) },
+      fetchImpl: async (url, options) => {
+        const requestBody = JSON.parse(options.body);
+        requests.push({ url, options, requestBody });
+        if (requestBody.to === "94771234568") {
+          return new Response(JSON.stringify({ error: { code: 132001, message: "Template missing" } }), { status: 400 });
+        }
+        return new Response(JSON.stringify({ messages: [{ id: "wamid.test-001" }] }), { status: 200 });
+      }
+    });
+
+    assert.deepEqual(result, { matched: 2, sent: 1, failed: 1 });
+    assert.equal(requests.length, 2);
+    const successfulRequest = requests.find(request => request.requestBody.to === "94771234567");
+    assert.equal(successfulRequest.url, "https://graph.facebook.com/v21.0/1234567890/messages");
+    assert.equal(successfulRequest.options.headers.Authorization, "Bearer test-token");
+    assert.equal(successfulRequest.requestBody.template.name, "service_reminder_template");
+    assert.deepEqual(successfulRequest.requestBody.template.language, { code: "en" });
+    assert.deepEqual(successfulRequest.requestBody.template.components[0].parameters.map(parameter => parameter.text), [
+      "WhatsApp Customer", "WP WA 3001 / TVS Apache", "January 4, 2026"
+    ]);
+    assert.equal(logs.filter(entry => entry[0] === "WhatsApp service reminder failed.").length, 1);
+
+    const tracking = db.prepare(`
+      SELECT id,reminder_sent AS sent,whatsapp_sent_at AS sentAt,
+             whatsapp_message_id AS messageId,whatsapp_last_error AS lastError
+      FROM service_reminders WHERE id LIKE 'whatsapp-%' ORDER BY id
+    `).all();
+    assert.equal(tracking.find(row => row.id === "whatsapp-success").sent, 1);
+    assert.equal(tracking.find(row => row.id === "whatsapp-success").messageId, "wamid.test-001");
+    assert.equal(tracking.find(row => row.id === "whatsapp-success").lastError, null);
+    assert.equal(tracking.find(row => row.id === "whatsapp-failure").sent, 0);
+    assert.match(tracking.find(row => row.id === "whatsapp-failure").lastError, /Template missing/);
+    assert.equal(db.prepare("SELECT reminder_sent FROM service_reminders WHERE id='whatsapp-no-consent'").get().reminder_sent, 0);
+    db.prepare("DELETE FROM service_reminders WHERE id LIKE 'whatsapp-%'").run();
+    db.prepare("DELETE FROM vehicles WHERE registration IN ('WP WA 3001','WP WA 3002')").run();
+  } finally {
+    db.close();
   }
 });
 
@@ -551,6 +694,7 @@ test("supervisors create jobs and assigned mechanics advance their status", asyn
   const supervisorProduct = supervisorBootstrap.body.products.find(product => product.id === "p1");
   assert.ok(supervisorProduct);
   assert.equal(Object.hasOwn(supervisorProduct, "cost"), false);
+  assert.equal(typeof supervisorProduct.barcode, "string");
   assert.equal(supervisorBootstrap.body.sales.length, 0);
   const job = {
     id: "J-test-0001",
@@ -594,8 +738,20 @@ test("supervisors create jobs and assigned mechanics advance their status", asyn
     events: [{ eventId: "event-job-status-01", type: "job.status", payload: { id: job.id, status: "In Progress" } }]
   }, mechanic.body.token);
   assert.deepEqual(advanced.body.synced, ["event-job-status-01"]);
+
+  const unauthorizedAssignment = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-job-mechanic-denied", type: "job.mechanic", payload: { id: job.id, mechanic: "Mechanic Two" } }]
+  }, mechanic.body.token);
+  assert.equal(unauthorizedAssignment.body.rejected.length, 1);
+
+  const assignment = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-job-mechanic-01", type: "job.mechanic", payload: { id: job.id, mechanic: "Mechanic Two" } }]
+  }, supervisor.body.token);
+  assert.deepEqual(assignment.body.synced, ["event-job-mechanic-01"]);
+
   const bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
   assert.equal(bootstrap.body.jobs[0].status, "In Progress");
+  assert.equal(bootstrap.body.jobs[0].mechanic, "Mechanic Two");
   assert.equal(bootstrap.body.jobs[0].supervisor, job.supervisor);
   assert.equal(supervisorBootstrap.body.jobs.length, 0);
 });
@@ -688,6 +844,106 @@ test("service menu prices calculate and persist itemized job estimates", async (
   assert.match(invalidTotal.body.rejected[0].error, /does not match/);
 });
 
+test("job cards can be edited and soft-deleted with owner-visible actor and time audit", async () => {
+  const supervisorCreated = await request("POST", "/api/users", {
+    username: "audit-job-supervisor",
+    displayName: "Audit Job Supervisor",
+    role: "supervisor",
+    password: "audit-job-supervisor-password"
+  }, ownerToken);
+  assert.equal(supervisorCreated.status, 201);
+  const supervisorLogin = await request("POST", "/api/login", {
+    username: "audit-job-supervisor",
+    password: "audit-job-supervisor-password"
+  });
+  const supervisorToken = supervisorLogin.body.token;
+
+  const menu = await request("POST", "/api/service-items", {
+    items: [],
+    newItem: { name: "Audit job estimate item", unitPrice: 1250 }
+  }, ownerToken);
+  assert.equal(menu.status, 200);
+  const estimateItem = menu.body.items.find(item => item.name === "Audit job estimate item");
+  const job = {
+    id: "J-audit-edit-delete-01",
+    customer: "Original Job Customer",
+    phone: "0771234567",
+    vehicle: "TVS Apache",
+    registration: "WP AUD 1001",
+    concern: "Original concern",
+    mechanic: "Mechanic One",
+    supervisor: "Original Supervisor",
+    status: "Pending",
+    estimate: 0,
+    estimateItems: [],
+    createdAt: Date.now(),
+    dueAt: Date.now() + 86400000
+  };
+  const created = await request("POST", "/api/sync", {
+    events: [{ eventId: "event-audit-job-create-01", type: "job.create", payload: job }]
+  }, ownerToken);
+  assert.deepEqual(created.body.synced, ["event-audit-job-create-01"]);
+
+  const update = await request("POST", "/api/service/jobs/" + job.id + "/edit", {
+    customer: "Updated Job Customer",
+    phone: "0777654321",
+    vehicle: "TVS Apache RTR",
+    registration: "WP AUD 1002",
+    concern: "Service and brake check",
+    mechanic: "Mechanic Two",
+    supervisor: "Audit Job Supervisor",
+    odometerKm: 15000,
+    dueAt: Date.now() + 2 * 86400000,
+    estimateItems: [{
+      serviceItemId: estimateItem.id,
+      name: estimateItem.name,
+      quantity: 2,
+      unitPrice: estimateItem.unitPrice
+    }]
+  }, supervisorToken);
+  assert.equal(update.status, 200);
+  assert.equal(update.body.estimate, 2500);
+  const editedJob = (await request("GET", "/api/bootstrap", undefined, ownerToken)).body.jobs
+    .find(item => item.id === job.id);
+  assert.equal(editedJob.customer, "Updated Job Customer");
+  assert.equal(editedJob.mechanic, "Mechanic Two");
+  assert.equal(editedJob.estimate, 2500);
+  assert.equal(editedJob.estimateItems.length, 1);
+
+  const supervisorAudit = await request("GET", "/api/audit-log", undefined, supervisorToken);
+  assert.equal(supervisorAudit.status, 403);
+  const updateAudit = await request("GET", "/api/audit-log?search=job.updated", undefined, ownerToken);
+  assert.equal(updateAudit.status, 200);
+  const updateRecord = updateAudit.body.records.find(record => record.entityId === job.id);
+  assert.ok(updateRecord);
+  assert.equal(updateRecord.actorName, "Audit Job Supervisor");
+  assert.equal(updateRecord.actorUsername, "audit-job-supervisor");
+  assert.equal(updateRecord.actorRole, "supervisor");
+  assert.equal(Number.isSafeInteger(updateRecord.createdAt), true);
+  assert.equal(updateRecord.details.before.customer, job.customer);
+  assert.equal(updateRecord.details.after.customer, "Updated Job Customer");
+
+  const deleted = await request("DELETE", "/api/service/jobs/" + job.id, undefined, supervisorToken);
+  assert.equal(deleted.status, 200);
+  const activeJob = (await request("GET", "/api/bootstrap", undefined, ownerToken)).body.jobs
+    .find(item => item.id === job.id);
+  assert.equal(activeJob, undefined);
+  const audit = await request("GET", "/api/audit-log?search=job.deleted", undefined, ownerToken);
+  const deleteRecord = audit.body.records.find(record => record.entityId === job.id);
+  assert.ok(deleteRecord);
+  assert.equal(deleteRecord.actorName, "Audit Job Supervisor");
+  assert.equal(deleteRecord.createdAt, deleted.body.deletedAt);
+
+  const db = new DatabaseSync(join(temporaryDirectory, "test.sqlite3"));
+  try {
+    const archived = db.prepare("SELECT deleted_at AS deletedAt,deleted_by AS deletedBy FROM jobs WHERE id=?").get(job.id);
+    assert.equal(archived.deletedAt, deleted.body.deletedAt);
+    assert.equal(archived.deletedBy, supervisorCreated.body.id);
+  } finally {
+    db.close();
+  }
+});
+
 test("vehicle history tracks mileage, claims, consented reminders and job photos", async () => {
   const job = {
     id: "J-service-history-01",
@@ -752,13 +1008,15 @@ test("vehicle history tracks mileage, claims, consented reminders and job photos
       { eventId: "event-service-complete-01", type: "job.status", payload: { id: job.id, status: "Completed" } }
     ]
   }, ownerToken);
-  assert.equal(completed.body.synced.length, 2);
+  assert.deepEqual(completed.body.synced, ["event-service-progress-01"]);
+  assert.equal(completed.body.rejected.length, 1);
+  assert.match(completed.body.rejected[0].error, /Job status update is invalid/);
   history = await request("GET", "/api/service?registration=WP%20ABC%201234", undefined, ownerToken);
   assert.equal(history.body.claims[0].status, "Submitted");
   assert.equal(history.body.reminders[0].consent, 1);
   assert.equal(history.body.reminders[0].status, "Completed");
   assert.equal(history.body.jobs[0].photoCount, 1);
-  assert.equal(history.body.jobs[0].status, "Completed");
+  assert.equal(history.body.jobs[0].status, "In Progress");
 });
 
 test("service billing issues stock once, invoices final charges and records payments", async () => {
@@ -845,6 +1103,8 @@ test("service billing issues stock once, invoices final charges and records paym
   let bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
   assert.equal(bootstrap.body.products.find(item => item.id === product.id).stock, 3);
   assert.equal(bootstrap.body.jobs.find(item => item.id === job.id).issuedParts[0].quantity, 2);
+  const deleteIssuedJob = await request("DELETE", "/api/service/jobs/" + job.id, undefined, supervisor.body.token);
+  assert.equal(deleteIssuedJob.status, 409);
 
   const invoice = await request("POST", "/api/service/jobs/" + job.id + "/invoice", {
     labourTotal: 800,
@@ -863,6 +1123,31 @@ test("service billing issues stock once, invoices final charges and records paym
     items: [{ productId: product.id, quantity: 1 }]
   }, supervisor.body.token);
   assert.equal(issueAfterInvoice.status, 409);
+  const editAfterInvoice = await request("POST", "/api/service/jobs/" + job.id + "/edit", {
+    customer: job.customer,
+    phone: job.phone,
+    vehicle: job.vehicle,
+    registration: job.registration,
+    concern: job.concern,
+    mechanic: job.mechanic,
+    supervisor: "Service Supervisor",
+    odometerKm: 0,
+    dueAt: job.dueAt,
+    estimateItems: []
+  }, ownerToken);
+  assert.equal(editAfterInvoice.status, 409);
+  const deleteInvoicedJob = await request("DELETE", "/api/service/jobs/" + job.id, undefined, ownerToken);
+  assert.equal(deleteInvoicedJob.status, 409);
+  const mechanicAfterInvoice = await request("POST", "/api/sync", {
+    events: [{
+      eventId: "event-service-invoice-mechanic-01",
+      type: "job.mechanic",
+      payload: { id: job.id, mechanic: "Another Mechanic" }
+    }]
+  }, ownerToken);
+  assert.equal(mechanicAfterInvoice.status, 200);
+  assert.deepEqual(mechanicAfterInvoice.body.synced, []);
+  assert.match(mechanicAfterInvoice.body.rejected[0].error, /cannot be changed after the job is completed or invoiced/);
   bootstrap = await request("GET", "/api/bootstrap", undefined, ownerToken);
   const savedJob = bootstrap.body.jobs.find(item => item.id === job.id);
   assert.equal(savedJob.status, "Completed");
@@ -1111,8 +1396,8 @@ test("owner reports compute net POS profit and cashier billing hides costs", asy
   assert.equal(report.body.summary.netRevenue, 1040);
   assert.equal(report.body.summary.costOfGoodsSold, 820);
   assert.equal(report.body.summary.grossProfit, 220);
-  assert.equal(report.body.summary.completedServiceJobs, 3);
-  assert.equal(report.body.summary.completedServiceEstimate, 4200);
+  assert.equal(report.body.summary.completedServiceJobs, 2);
+  assert.equal(report.body.summary.completedServiceEstimate, 1800);
   assert.equal(report.body.summary.serviceRevenue, 2400);
   assert.equal(report.body.summary.servicePartCost, 250);
   assert.equal(report.body.summary.serviceGrossProfit, 2150);
@@ -1399,4 +1684,55 @@ test("owner backup endpoint verifies a disposable restored copy without replacin
   } finally {
     liveDatabase.close();
   }
+});
+
+test("low-stock client order list contains part code, name and current stock", async () => {
+  const fixture = await request("POST", "/api/sync", {
+    events: [
+      {
+        eventId: "event-test-grn-order-product",
+        type: "product.create",
+        payload: {
+          id: "p-grn-order-test", name: "GRN Test Part", sku: "GRN-TEST-001", barcode: "",
+          category: "TVS Genuine", rack: "GRN-01", stock: 5, minStock: 1, cost: 245, price: 300,
+          taxCode: "", taxPercent: 0
+        }
+      },
+      {
+        eventId: "event-test-grn-over-threshold",
+        type: "product.create",
+        payload: {
+          id: "p-grn-over-threshold", name: "Above Threshold Part", sku: "GRN-TEST-002", barcode: "",
+          category: "TVS Genuine", rack: "GRN-02", stock: 6, minStock: 1, cost: 300, price: 350,
+          taxCode: "", taxPercent: 0
+        }
+      }
+    ]
+  }, ownerToken);
+  assert.equal(fixture.body.rejected.length, 0);
+
+  const aboveThreshold = await request("POST", "/api/purchasing/reorder-queue", { productId: "p-grn-over-threshold" }, ownerToken);
+  assert.equal(aboveThreshold.status, 409);
+  const added = await request("POST", "/api/purchasing/reorder-queue", { productId: "p-grn-order-test" }, ownerToken);
+  assert.equal(added.status, 201);
+  assert.equal(added.body.added, true);
+
+  const duplicate = await request("POST", "/api/purchasing/reorder-queue", { productId: "p-grn-order-test" }, ownerToken);
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.body.added, false);
+
+  const purchasing = await request("GET", "/api/purchasing", undefined, ownerToken);
+  const queued = purchasing.body.grnQueue.find(item => item.productId === "p-grn-order-test");
+  assert.deepEqual(
+    { sku: queued.sku, name: queued.name, stock: queued.stock },
+    { sku: "GRN-TEST-001", name: "GRN Test Part", stock: 5 }
+  );
+
+  const removed = await fetch(baseUrl + "/api/purchasing/reorder-queue/p-grn-order-test", {
+    method: "DELETE",
+    headers: { Authorization: "Bearer " + ownerToken }
+  });
+  assert.equal(removed.status, 200);
+  const emptyQueue = await request("GET", "/api/purchasing", undefined, ownerToken);
+  assert.equal(emptyQueue.body.grnQueue.some(item => item.productId === "p-grn-order-test"), false);
 });
