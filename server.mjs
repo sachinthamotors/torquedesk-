@@ -387,6 +387,8 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       whatsapp_sent_at INTEGER,
       whatsapp_message_id TEXT,
       whatsapp_last_error TEXT,
+      whatsapp_claim_token TEXT,
+      whatsapp_claim_until INTEGER,
       CHECK(due_at IS NOT NULL OR due_mileage IS NOT NULL)
     );
     CREATE TABLE IF NOT EXISTS job_photos (
@@ -589,6 +591,17 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
       error TEXT NOT NULL DEFAULT '',
       created_by INTEGER REFERENCES users(id)
     );
+    CREATE TABLE IF NOT EXISTS idempotency_requests (
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      idempotency_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      response_status INTEGER,
+      response_json TEXT,
+      created_at INTEGER NOT NULL,
+      completed_at INTEGER,
+      PRIMARY KEY(user_id,idempotency_key),
+      CHECK((response_status IS NULL) = (response_json IS NULL))
+    );
   `);
   migrateBankTransferMethods(db);
   const supplierColumns = new Set(db.prepare("PRAGMA table_info(suppliers)").all().map(column => column.name));
@@ -666,7 +679,10 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
   if (!reminderColumns.has("whatsapp_sent_at")) db.exec("ALTER TABLE service_reminders ADD COLUMN whatsapp_sent_at INTEGER");
   if (!reminderColumns.has("whatsapp_message_id")) db.exec("ALTER TABLE service_reminders ADD COLUMN whatsapp_message_id TEXT");
   if (!reminderColumns.has("whatsapp_last_error")) db.exec("ALTER TABLE service_reminders ADD COLUMN whatsapp_last_error TEXT");
+  if (!reminderColumns.has("whatsapp_claim_token")) db.exec("ALTER TABLE service_reminders ADD COLUMN whatsapp_claim_token TEXT");
+  if (!reminderColumns.has("whatsapp_claim_until")) db.exec("ALTER TABLE service_reminders ADD COLUMN whatsapp_claim_until INTEGER");
   db.exec("CREATE INDEX IF NOT EXISTS service_reminders_whatsapp_due ON service_reminders(status,consent,reminder_sent,due_at)");
+  db.exec("CREATE INDEX IF NOT EXISTS service_reminders_whatsapp_claim ON service_reminders(status,consent,reminder_sent,whatsapp_claim_until,due_at)");
   db.exec(`
     UPDATE jobs SET status='In Progress',completed_at=NULL
     WHERE status='Completed' AND deleted_at IS NULL
@@ -724,19 +740,18 @@ export function initializeDatabase(dbPath, adminPassword, seedProducts = SEED_PR
   let generatedPassword;
   if (db.prepare("SELECT COUNT(*) AS count FROM users").get().count === 0) {
     const username = process.env.TORQUEDESK_ADMIN_USERNAME?.trim() || "owner";
-    generatedPassword = adminPassword || process.env.TORQUEDESK_ADMIN_PASSWORD;
-    if (!generatedPassword) {
-      const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_";
-      generatedPassword = Array.from({ length: 24 }, () => alphabet[randomInt(alphabet.length)]).join("");
-    }
-    if (generatedPassword.length < 12) {
+    const configuredPassword = adminPassword || process.env.TORQUEDESK_ADMIN_PASSWORD;
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_";
+    const bootstrapPassword = configuredPassword || (generatedPassword =
+      Array.from({ length: 24 }, () => alphabet[randomInt(alphabet.length)]).join(""));
+    if (bootstrapPassword.length < 12) {
       db.close();
       throw new Error("TORQUEDESK_ADMIN_PASSWORD must be at least 12 characters.");
     }
     db.prepare(`
       INSERT INTO users (username,display_name,role,password_hash,created_at)
       VALUES (?,?,?,?,?)
-    `).run(username, "Dealer Owner", "owner", hashPassword(generatedPassword), Date.now());
+    `).run(username, "Dealer Owner", "owner", hashPassword(bootstrapPassword), Date.now());
   }
   db.close();
   return generatedPassword;
@@ -898,6 +913,7 @@ function createBackupManager(dbPath, backupDir) {
 
 function jsonResponse(res, status, value) {
   const body = Buffer.from(JSON.stringify(value));
+  persistIdempotencyResponse(res, status, body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": body.length,
@@ -905,6 +921,76 @@ function jsonResponse(res, status, value) {
     "X-Content-Type-Options": "nosniff"
   });
   res.end(body);
+}
+
+function isIdempotentMutation(method, pathname) {
+  if (method === "DELETE") return /^\/api\/purchasing\/reorder-queue\/[^/]+$/.test(pathname);
+  if (method !== "POST") return false;
+  return /^\/api\/(?:purchase-orders(?:\/[^/]+\/(?:approve|discard-draft|receive))?|purchasing\/reorder-queue|suppliers(?:\/[^/]+\/lead-time)?|supplier-payments|supplier-returns|sales\/[^/]+\/(?:payments|returns)|cash-closes|service\/jobs\/[^/]+\/(?:parts|invoice)|service\/invoices\/[^/]+\/payments)$/.test(pathname);
+}
+
+function beginIdempotentMutation(dbPath, req, res, pathname, body) {
+  if (!isIdempotentMutation(req.method, pathname)) return false;
+  const user = getUser(req, dbPath);
+  if (!user) return false;
+  const key = String(req.headers["idempotency-key"] || "");
+  if (!/^[A-Za-z0-9._:-]{16,200}$/.test(key)) {
+    jsonResponse(res, 400, { error: "A valid Idempotency-Key header is required for this operation." });
+    return true;
+  }
+  const requestHash = createHash("sha256")
+    .update(JSON.stringify([req.method, pathname, body === undefined ? null : body]))
+    .digest("hex");
+  const db = openDatabase(dbPath);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const existing = db.prepare(`
+      SELECT request_hash AS requestHash,response_status AS responseStatus,response_json AS responseJson
+      FROM idempotency_requests WHERE user_id=? AND idempotency_key=?
+    `).get(user.id, key);
+    if (existing) {
+      db.exec("ROLLBACK");
+      if (existing.requestHash !== requestHash) {
+        jsonResponse(res, 409, { error: "Idempotency-Key was already used for a different request." });
+      } else if (existing.responseStatus == null || existing.responseJson == null) {
+        jsonResponse(res, 409, { error: "This operation is still processing; retry with the same Idempotency-Key." });
+      } else {
+        jsonResponse(res, existing.responseStatus, JSON.parse(existing.responseJson));
+      }
+      return true;
+    }
+    db.prepare(`
+      INSERT INTO idempotency_requests
+        (user_id,idempotency_key,request_hash,created_at)
+      VALUES (?,?,?,?)
+    `).run(user.id, key, requestHash, Date.now());
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* The transaction may already have rolled back. */ }
+    throw error;
+  } finally {
+    db.close();
+  }
+  res.idempotencyContext = { dbPath, userId: user.id, key };
+  return false;
+}
+
+function persistIdempotencyResponse(res, status, body) {
+  const context = res.idempotencyContext;
+  if (!context || status >= 500) return;
+  const db = openDatabase(context.dbPath);
+  try {
+    const result = db.prepare(`
+      UPDATE idempotency_requests
+      SET response_status=?,response_json=?,completed_at=?
+      WHERE user_id=? AND idempotency_key=? AND response_status IS NULL
+    `).run(status, body.toString("utf8"), Date.now(), context.userId, context.key);
+    if (result.changes !== 1) {
+      console.error("Could not persist the idempotency result for a completed mutation.");
+    }
+  } finally {
+    db.close();
+  }
 }
 
 async function readJson(req) {
@@ -1698,6 +1784,48 @@ function purchasingData(db) {
     payments,
     returns
   };
+}
+
+function changeOwnPassword(dbPath, req, res, body) {
+  const user = getUser(req, dbPath);
+  if (!user) {
+    jsonResponse(res, 401, { error: "Sign in required." });
+    return;
+  }
+  if (typeof body.currentPassword !== "string" || typeof body.newPassword !== "string" ||
+      body.currentPassword.length > 1024 || body.newPassword.length < 12 || body.newPassword.length > 1024) {
+    jsonResponse(res, 400, { error: "Enter your current password and a new password of at least 12 characters." });
+    return;
+  }
+  const token = String(req.headers.authorization || "").slice(7).trim();
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const db = openDatabase(dbPath);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const account = db.prepare("SELECT password_hash AS passwordHash FROM users WHERE id=? AND active=1").get(user.id);
+    if (!account || !verifyPassword(body.currentPassword, account.passwordHash)) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 400, { error: "Current password is incorrect." });
+      return;
+    }
+    if (verifyPassword(body.newPassword, account.passwordHash)) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 400, { error: "Choose a new password different from your current password." });
+      return;
+    }
+    db.prepare("UPDATE users SET password_hash=? WHERE id=?")
+      .run(hashPassword(body.newPassword), user.id);
+    db.prepare("DELETE FROM sessions WHERE user_id=? AND token_hash<>?")
+      .run(user.id, tokenHash);
+    logAudit(db, user.id, "user.password_changed", "user", String(user.id), {});
+    db.exec("COMMIT");
+    jsonResponse(res, 200, { ok: true });
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* The transaction may already have rolled back. */ }
+    throw error;
+  } finally {
+    db.close();
+  }
 }
 
 function addLowStockToGrnQueue(dbPath, req, res, body) {
@@ -3710,10 +3838,158 @@ function getReports(dbPath, req, res, url) {
   }
 }
 
+function websiteIntegrationAuthorized(req, expectedKey) {
+  const expected = Buffer.from(String(expectedKey || ""));
+  const provided = Buffer.from(String(req.headers["x-torquedesk-integration-key"] || ""));
+  return expected.length >= 32 && expected.length === provided.length &&
+    timingSafeEqual(expected, provided);
+}
+
+function getWebsiteIntegrationSnapshot(dbPath, url) {
+  const db = openDatabase(dbPath);
+  try {
+    const jobNumber = String(url.searchParams.get("job") || "").trim();
+    const registration = String(url.searchParams.get("registration") || "").trim().toUpperCase();
+    if (jobNumber.length > 120 || registration.length > 40) {
+      throw new Error("The job or registration lookup is too long.");
+    }
+    const jobs = db.prepare(`
+      SELECT j.id AS jobNumber,j.customer AS ownerName,j.phone,j.vehicle AS bike,
+        j.registration AS reg,j.concern AS service,j.status AS posStatus,j.estimate,
+        j.mechanic,j.supervisor,j.odometer_km AS odometerKm,j.created_at AS createdAt,
+        j.due_at AS dueAt,j.completed_at AS completedAt,
+        si.id AS invoiceNumber,si.total AS invoiceTotal,si.issued_at AS invoiceIssuedAt
+      FROM jobs j LEFT JOIN service_invoices si ON si.job_id=j.id
+      WHERE j.deleted_at IS NULL
+        AND (?='' OR
+          replace(replace(replace(replace(upper(j.id),' ',''),'-',''),'.',''),'/','')=
+            replace(replace(replace(replace(upper(?),' ',''),'-',''),'.',''),'/','') OR
+          replace(replace(replace(replace(upper(j.registration),' ',''),'-',''),'.',''),'/','')=
+            replace(replace(replace(replace(upper(?),' ',''),'-',''),'.',''),'/',''))
+      ORDER BY j.created_at DESC LIMIT ?
+    `).all(jobNumber || registration, jobNumber, registration, jobNumber || registration ? 5000 : 500);
+    const estimateItems = db.prepare(`
+      SELECT name,quantity,unit_price AS unitPrice
+      FROM job_estimate_items WHERE job_id=? ORDER BY rowid
+    `);
+    const invoiceItems = db.prepare(`
+      SELECT item_type AS itemType,description,quantity,unit_price AS unitPrice,
+        line_subtotal AS lineSubtotal,line_total AS lineTotal
+      FROM service_invoice_items WHERE invoice_id=? ORDER BY rowid
+    `);
+    const mappedJobs = jobs.map(job => ({
+      ...job,
+      estimateItems: estimateItems.all(job.jobNumber),
+      invoiceItems: job.invoiceNumber ? invoiceItems.all(job.invoiceNumber) : [],
+      invoiceNumber: job.invoiceNumber || null,
+      invoiceTotal: job.invoiceTotal == null ? null : Number(job.invoiceTotal),
+      invoiceIssuedAt: job.invoiceIssuedAt == null ? null : Number(job.invoiceIssuedAt),
+      createdAt: Number(job.createdAt),
+      dueAt: Number(job.dueAt),
+      completedAt: job.completedAt == null ? null : Number(job.completedAt),
+      odometerKm: Number(job.odometerKm),
+      estimate: Number(job.estimate)
+    }));
+    const products = db.prepare(`
+      SELECT id,sku,name,category,price
+      FROM products WHERE price>0 ORDER BY name COLLATE NOCASE
+    `).all();
+    const serviceItems = db.prepare(`
+      SELECT id,name,unit_price AS unitPrice
+      FROM service_catalog WHERE unit_price IS NOT NULL ORDER BY name COLLATE NOCASE
+    `).all();
+    return { generatedAt: Date.now(), jobs: mappedJobs, products, serviceItems };
+  } finally {
+    db.close();
+  }
+}
+
+function createWebsiteBooking(dbPath, req, res, body) {
+  const booking = body && body.job;
+  if (!booking || typeof booking !== "object" ||
+      typeof booking.jobNumber !== "string" || !booking.jobNumber.trim() || booking.jobNumber.length > 120 ||
+      typeof booking.ownerName !== "string" || !booking.ownerName.trim() || booking.ownerName.length > 120 ||
+      typeof booking.phone !== "string" || !booking.phone.trim() || booking.phone.length > 40 ||
+      typeof booking.bike !== "string" || !booking.bike.trim() || booking.bike.length > 120 ||
+      typeof booking.reg !== "string" || !booking.reg.trim() || booking.reg.length > 40 ||
+      typeof booking.service !== "string" || !booking.service.trim() || booking.service.length > 1000 ||
+      typeof booking.notes !== "string" || booking.notes.length > 1000 ||
+      !Number.isSafeInteger(booking.estimate) || booking.estimate < 0 || booking.estimate > 100_000_000 ||
+      !Number.isSafeInteger(booking.dueAt) || booking.dueAt < Date.now() - 86400000) {
+    jsonResponse(res, 400, { error: "Website booking details are invalid." });
+    return;
+  }
+  const db = openDatabase(dbPath);
+  try {
+    const owner = db.prepare("SELECT id FROM users WHERE role='owner' AND active=1 ORDER BY id LIMIT 1").get();
+    if (!owner) {
+      jsonResponse(res, 503, { error: "No active owner account is available to record the website booking." });
+      return;
+    }
+    db.exec("BEGIN IMMEDIATE");
+    if (db.prepare("SELECT 1 FROM jobs WHERE id=?").get(booking.jobNumber)) {
+      db.exec("ROLLBACK");
+      jsonResponse(res, 409, { error: "This website booking has already been recorded." });
+      return;
+    }
+    const now = Date.now();
+    const registration = booking.reg.trim().toUpperCase();
+    db.prepare(`
+      INSERT INTO jobs
+        (id,customer,phone,vehicle,registration,concern,mechanic,supervisor,status,estimate,
+         created_at,due_at,created_by,odometer_km)
+      VALUES (?,?,?,?,?,?,'Website booking','', 'Pending', ?,?,?,?,0)
+    `).run(booking.jobNumber.trim(), booking.ownerName.trim(), booking.phone.trim(),
+      booking.bike.trim(), registration,
+      [booking.service.trim(), booking.notes.trim()].filter(Boolean).join(" — "),
+      booking.estimate, now, booking.dueAt, owner.id);
+    db.prepare(`
+      INSERT INTO vehicles (registration,customer,phone,make_model,current_mileage,updated_at)
+      VALUES (?,?,?, ?,0,?)
+      ON CONFLICT(registration) DO UPDATE SET
+        customer=excluded.customer,phone=excluded.phone,make_model=excluded.make_model,
+        updated_at=excluded.updated_at
+    `).run(registration, booking.ownerName.trim(), booking.phone.trim(), booking.bike.trim(), now);
+    logAudit(db, owner.id, "website_booking.created", "job", booking.jobNumber.trim(), {
+      registration, source: "Sachintha Motors website"
+    }, now);
+    db.exec("COMMIT");
+    jsonResponse(res, 201, { jobNumber: booking.jobNumber.trim(), posStatus: "Pending", synced: true });
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* The transaction may already have rolled back. */ }
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
 async function handleRequest(req, res, options, failedLogins) {
-  const { dbPath, root, backupManager, bankTransferDetails } = options;
+  const { dbPath, root, backupManager, bankTransferDetails, requireHttps, trustProxy, websiteIntegrationKey } = options;
   const url = new URL(req.url, "http://localhost");
   const pathname = url.pathname;
+  const forwardedProto = trustProxy
+    ? String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase()
+    : "";
+  if (requireHttps && !req.socket.encrypted && forwardedProto !== "https") {
+    jsonResponse(res, 426, { error: "HTTPS is required for this service." });
+    return;
+  }
+  if (req.method === "GET" && pathname === "/api/integrations/website") {
+    if (!String(websiteIntegrationKey || "").trim()) {
+      jsonResponse(res, 503, { error: "Website integration is not configured." });
+      return;
+    }
+    if (!websiteIntegrationAuthorized(req, websiteIntegrationKey)) {
+      jsonResponse(res, 401, { error: "Website integration authorization required." });
+      return;
+    }
+    try {
+      jsonResponse(res, 200, getWebsiteIntegrationSnapshot(dbPath, url));
+    } catch (error) {
+      jsonResponse(res, 400, { error: error.message });
+    }
+    return;
+  }
   if (req.method === "GET" && pathname === "/api/health") {
     jsonResponse(res, 200, { ok: true, service: "torquedesk" });
     return;
@@ -3769,6 +4045,19 @@ async function handleRequest(req, res, options, failedLogins) {
       jsonResponse(res, 400, { error: error.message });
       return;
     }
+    if (pathname === "/api/integrations/website") {
+      if (!String(websiteIntegrationKey || "").trim()) {
+        jsonResponse(res, 503, { error: "Website integration is not configured." });
+        return;
+      }
+      if (!websiteIntegrationAuthorized(req, websiteIntegrationKey)) {
+        jsonResponse(res, 401, { error: "Website integration authorization required." });
+        return;
+      }
+      createWebsiteBooking(dbPath, req, res, body);
+      return;
+    }
+    if (beginIdempotentMutation(dbPath, req, res, pathname, body)) return;
     if (pathname === "/api/login") {
       const ip = req.socket.remoteAddress || "unknown";
       const previous = failedLogins.get(ip);
@@ -3875,6 +4164,10 @@ async function handleRequest(req, res, options, failedLogins) {
     }
     if (pathname === "/api/users") {
       createUser(dbPath, req, res, body);
+      return;
+    }
+    if (pathname === "/api/session/password") {
+      changeOwnPassword(dbPath, req, res, body);
       return;
     }
     if (pathname === "/api/vehicles/import/preview") {
@@ -3998,6 +4291,7 @@ async function handleRequest(req, res, options, failedLogins) {
     jsonResponse(res, 404, { error: "Endpoint not found." });
     return;
   }
+  if (req.method === "DELETE" && beginIdempotentMutation(dbPath, req, res, pathname, undefined)) return;
   const grnQueueDelete = pathname.match(/^\/api\/purchasing\/reorder-queue\/([^/]+)$/);
   if (req.method === "DELETE" && grnQueueDelete) {
     removeGrnQueueItem(dbPath, req, res, grnQueueDelete[1]);
@@ -4118,7 +4412,13 @@ async function handleRequest(req, res, options, failedLogins) {
   }
 
   const appEntryPath = ["/APP", "/APP/", "/APP/index.html"].includes(pathname);
-  const relativePath = decodeURIComponent(pathname === "/" || appEntryPath ? "/index.html" : pathname);
+  let relativePath;
+  try {
+    relativePath = decodeURIComponent(pathname === "/" || appEntryPath ? "/index.html" : pathname);
+  } catch {
+    jsonResponse(res, 400, { error: "URL path contains invalid encoding." });
+    return;
+  }
   const filePath = resolve(root, "." + relativePath);
   const pathFromRoot = relative(root, filePath);
   const publicPath = pathFromRoot.split(sep).join("/");
@@ -4153,6 +4453,9 @@ export function createAppServer({
   root = ROOT,
   bankTransferDetails = getBankTransferDetails(),
   adminPassword,
+  requireHttps = process.env.TORQUEDESK_REQUIRE_HTTPS === "true",
+  trustProxy = process.env.TORQUEDESK_TRUST_PROXY === "true",
+  websiteIntegrationKey = process.env.TORQUEDESK_WEBSITE_INTEGRATION_KEY || "",
   seedProducts = SEED_PRODUCTS
 } = {}) {
   const generatedPassword = initializeDatabase(dbPath, adminPassword, seedProducts);
@@ -4160,7 +4463,9 @@ export function createAppServer({
   const backupManager = createBackupManager(dbPath, resolvedBackupDir);
   const failedLogins = new Map();
   const server = createServer((req, res) => {
-    handleRequest(req, res, { dbPath, root, backupManager, bankTransferDetails }, failedLogins).catch(error => {
+    handleRequest(req, res, {
+      dbPath, root, backupManager, bankTransferDetails, requireHttps, trustProxy, websiteIntegrationKey
+    }, failedLogins).catch(error => {
       console.error("Request failed.", error);
       if (!res.headersSent) jsonResponse(res, 500, { error: "Unexpected server error." });
       else res.destroy(error);

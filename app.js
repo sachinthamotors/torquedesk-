@@ -461,7 +461,7 @@
 
   function usersView() {
     return pageHeading("TEAM & PERMISSIONS", "Staff & access", "Create individual accounts with role-based access.", "Add staff member", "add-user", "＋") +
-      '<div class="table-panel"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th></tr></thead><tbody>' +
+      '<div class="table-panel"><div class="table-tools"><button class="button button-secondary" data-action="change-own-password">Change my password</button></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th></tr></thead><tbody>' +
       (state.users.length ? state.users.map(function (user) {
         return '<tr><td><strong>' + escapeHtml(user.displayName) + '</strong></td><td>' + escapeHtml(user.username) + '</td><td><span class="category-chip">' + escapeHtml(user.role) + '</span></td><td><span class="badge ' + (user.active ? "badge-ok" : "badge-out") + '">' + (user.active ? "Active" : "Disabled") + '</span></td></tr>';
       }).join("") : '<tr><td colspan="4"><div class="empty-state">No staff accounts loaded yet.</div></td></tr>') +
@@ -606,9 +606,41 @@
       '</tbody></table></div></section>';
   }
 
+  function isIdempotentMutation(path, method) {
+    const pathname = new URL(path, location.origin).pathname;
+    if (method === "DELETE") return /^\/api\/purchasing\/reorder-queue\/[^/]+$/.test(pathname);
+    if (method !== "POST") return false;
+    return /^\/api\/(?:purchase-orders(?:\/[^/]+\/(?:approve|discard-draft|receive))?|purchasing\/reorder-queue|suppliers(?:\/[^/]+\/lead-time)?|supplier-payments|supplier-returns|sales\/[^/]+\/(?:payments|returns)|cash-closes|service\/jobs\/[^/]+\/(?:parts|invoice)|service\/invoices\/[^/]+\/payments)$/.test(pathname);
+  }
+
+  async function mutationFetch(path, options) {
+    const method = String(options.method || "GET").toUpperCase();
+    const headers = new Headers(options.headers || {});
+    let storageKey = "";
+    if (isIdempotentMutation(path, method)) {
+      if (!globalThis.crypto || !crypto.subtle) {
+        throw new Error("Secure browser cryptography is required for payment and purchasing requests.");
+      }
+      const body = options.body == null ? "" : String(options.body);
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(path + "\n" + body));
+      const fingerprint = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+      storageKey = "torquedesk-idempotency-" + fingerprint;
+      let key = sessionStorage.getItem(storageKey);
+      if (!key) {
+        key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          byte => byte.toString(16).padStart(2, "0")).join("");
+        sessionStorage.setItem(storageKey, key);
+      }
+      headers.set("Idempotency-Key", key);
+    }
+    const response = await fetch(path, { ...options, headers });
+    if (response.ok && storageKey) sessionStorage.removeItem(storageKey);
+    return response;
+  }
+
   async function billingRequest(path, body) {
     const token = localStorage.getItem("torquedesk-token");
-    const response = await fetch(path, {
+    const response = await mutationFetch(path, {
       method: body === undefined ? "GET" : "POST",
       headers: body === undefined ? { "Authorization": "Bearer " + token } : {
         "Authorization": "Bearer " + token, "Content-Type": "application/json"
@@ -1036,7 +1068,7 @@
 
   async function serviceRequest(path, body, method) {
     const token = localStorage.getItem("torquedesk-token");
-    const response = await fetch(path, {
+    const response = await mutationFetch(path, {
       method: method || (body === undefined ? "GET" : "POST"),
       headers: body === undefined ? { "Authorization": "Bearer " + token } : {
         "Authorization": "Bearer " + token, "Content-Type": "application/json"
@@ -1312,7 +1344,7 @@
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
-    const response = await fetch(path, options);
+    const response = await mutationFetch(path, options);
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Purchasing request failed.");
     return result;
@@ -1695,6 +1727,32 @@
     });
   }
 
+  function changeOwnPasswordModal() {
+    openModal("Change my password", "Use a new password of at least 12 characters. Other sessions for your account will be signed out.", [
+      field("currentPassword", "Current password", { type: "password" }),
+      field("newPassword", "New password", { type: "password", minLength: 12 }),
+      field("confirmPassword", "Confirm new password", { type: "password", minLength: 12 })
+    ].join(""), "Change password", async function (form) {
+      const newPassword = form.get("newPassword");
+      if (newPassword !== form.get("confirmPassword")) {
+        showToast("The new password entries do not match.");
+        return false;
+      }
+      const token = localStorage.getItem("torquedesk-token");
+      const response = await fetch("/api/session/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+        body: JSON.stringify({ currentPassword: form.get("currentPassword"), newPassword })
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        showToast(result.error || "Could not change password.");
+        return false;
+      }
+      showToast("Password changed. Other sessions were signed out.");
+    });
+  }
+
   function cartTaxTotals() {
     const lines = state.cart.map(function (line) {
       const product = state.data.products.find(function (item) { return item.id === line.id; });
@@ -2016,6 +2074,9 @@
     const backdropAction = options && options.closeOnBackdrop === false ? "" : ' data-action="close-modal"';
     root.innerHTML = '<div class="modal-backdrop"' + backdropAction + '><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-heading"><div><h2 id="modal-title">' + title + '</h2><p>' + description + '</p></div><button class="close-modal" data-action="close-modal" aria-label="Close dialog">×</button></div><form id="modal-form"><div class="form-grid">' + fields + '</div><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">' + submitLabel + '</button></div></form></section></div>';
     const modal = root.querySelector(".modal");
+    const modalForm = root.querySelector("#modal-form");
+    const submitButton = modalForm.querySelector('button[type="submit"]');
+    let submissionInProgress = false;
     modal.addEventListener("click", function (event) {
       const actionTarget = event.target.closest("[data-action]");
       if (actionTarget && modal.contains(actionTarget)) {
@@ -2023,14 +2084,22 @@
       }
       event.stopPropagation();
     });
-    root.querySelector("#modal-form").addEventListener("submit", async function (event) {
+    modalForm.addEventListener("submit", async function (event) {
       event.preventDefault();
+      if (submissionInProgress) return;
+      submissionInProgress = true;
+      submitButton.disabled = true;
       const formData = new FormData(event.currentTarget);
       try {
         if (await onSubmit(formData) !== false && root.contains(modal)) root.innerHTML = "";
       } catch (error) {
         console.error("Form submission failed.", error);
         showToast("Could not save this form. " + error.message);
+      } finally {
+        if (root.contains(modal)) {
+          submissionInProgress = false;
+          submitButton.disabled = false;
+        }
       }
     });
     const firstInput = root.querySelector("input, select, textarea");
@@ -3542,6 +3611,7 @@
       "export-inventory": ["owner", "storekeeper"],
       "resolve-stock-conflict": ["owner", "storekeeper"],
       "add-user": ["owner"],
+      "change-own-password": ["owner"],
       "add-supplier": ["owner", "storekeeper"],
       "edit-supplier-lead-time": ["owner", "storekeeper"],
       "create-purchase-order": ["owner", "storekeeper"],
@@ -3718,6 +3788,7 @@
       return;
     }
     if (action === "add-user") { addUserModal(); return; }
+    if (action === "change-own-password") { changeOwnPasswordModal(); return; }
     if (action === "add-supplier") { addSupplierModal(); return; }
     if (action === "edit-supplier-lead-time") {
       const supplier = state.purchasing && state.purchasing.suppliers.find(function (item) { return item.id === id; });

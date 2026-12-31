@@ -1,4 +1,5 @@
 import { schedule } from "node-cron";
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 const COLOMBO_OFFSET_MS = 330 * 60 * 1000;
@@ -116,25 +117,37 @@ export async function sendDueWhatsAppServiceReminders(db, {
     FROM service_reminders r
     JOIN vehicles v ON v.registration=r.registration
     WHERE r.status='Pending' AND r.consent=1 AND r.reminder_sent=0
+      AND (r.whatsapp_claim_until IS NULL OR r.whatsapp_claim_until<=?)
       AND r.due_at>=? AND r.due_at<?
     ORDER BY r.due_at,r.id
-  `).all(window.start, window.end);
+  `).all(now, window.start, window.end);
+  const claimReminder = db.prepare(`
+    UPDATE service_reminders
+    SET whatsapp_claim_token=?,whatsapp_claim_until=?
+    WHERE id=? AND status='Pending' AND consent=1 AND reminder_sent=0
+      AND (whatsapp_claim_until IS NULL OR whatsapp_claim_until<=?)
+  `);
   const updateSent = db.prepare(`
     UPDATE service_reminders
-    SET reminder_sent=1,whatsapp_sent_at=?,whatsapp_message_id=?,whatsapp_last_error=NULL
-    WHERE id=? AND status='Pending' AND consent=1 AND reminder_sent=0
+    SET reminder_sent=1,whatsapp_sent_at=?,whatsapp_message_id=?,whatsapp_last_error=NULL,
+        whatsapp_claim_token=NULL,whatsapp_claim_until=NULL
+    WHERE id=? AND status='Pending' AND consent=1 AND reminder_sent=0 AND whatsapp_claim_token=?
   `);
   const updateFailure = db.prepare(`
-    UPDATE service_reminders SET whatsapp_last_error=?
-    WHERE id=? AND status='Pending' AND consent=1 AND reminder_sent=0
+    UPDATE service_reminders
+    SET whatsapp_last_error=?,whatsapp_claim_token=NULL,whatsapp_claim_until=NULL
+    WHERE id=? AND status='Pending' AND consent=1 AND reminder_sent=0 AND whatsapp_claim_token=?
   `);
   const result = { matched: reminders.length, sent: 0, failed: 0 };
 
   for (const reminder of reminders) {
+    const claimToken = randomUUID();
+    const claim = claimReminder.run(claimToken, now + 5 * 60 * 1000, reminder.id, now);
+    if (claim.changes !== 1) continue;
     try {
       const payload = await sendWhatsAppTemplateMessage(reminder, configuration, fetchImpl);
       const messageId = payload.messages?.[0]?.id || null;
-      const updated = updateSent.run(now, messageId, reminder.id);
+      const updated = updateSent.run(now, messageId, reminder.id, claimToken);
       if (updated.changes === 1) {
         result.sent += 1;
         logger.info("WhatsApp service reminder sent.", {
@@ -146,7 +159,7 @@ export async function sendDueWhatsAppServiceReminders(db, {
     } catch (error) {
       const message = (error.httpStatus ? "HTTP " + error.httpStatus + ": " : "") +
         String(error.message || error).slice(0, 1000);
-      updateFailure.run(message, reminder.id);
+      updateFailure.run(message, reminder.id, claimToken);
       result.failed += 1;
       logger.error("WhatsApp service reminder failed.", {
         reminderId: reminder.id,

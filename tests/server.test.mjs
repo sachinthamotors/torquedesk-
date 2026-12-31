@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createAppServer, initializeDatabase } from "../server.mjs";
 import {
   normalizeSriLankanWhatsAppPhone,
@@ -14,11 +17,13 @@ import "../tax-rules.js";
 const { calculateTaxLines, allocateReturnedAmount } = globalThis.TorqueDeskTax;
 
 const OWNER_PASSWORD = "test-owner-password-123";
+const WEBSITE_INTEGRATION_KEY = "test-website-integration-key-1234567890";
 let temporaryDirectory;
 let app;
 let baseUrl;
 let ownerToken;
 let testDatabasePath;
+let testIdempotencySequence = 0;
 
 test.before(async () => {
   temporaryDirectory = await mkdtemp(join(tmpdir(), "torquedesk-"));
@@ -26,6 +31,9 @@ test.before(async () => {
   app = createAppServer({
     dbPath: testDatabasePath,
     adminPassword: OWNER_PASSWORD,
+    websiteIntegrationKey: WEBSITE_INTEGRATION_KEY,
+    requireHttps: false,
+    trustProxy: false,
     bankTransferDetails: {
       bankName: "Test National Bank",
       accountName: "TorqueDesk Test Account",
@@ -68,13 +76,22 @@ test.after(async () => {
   if (temporaryDirectory) await rm(temporaryDirectory, { recursive: true, force: true });
 });
 
-async function request(method, path, body, token) {
+async function request(method, path, body, token, options = {}) {
+  const headers = {
+    ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    ...(token ? { Authorization: "Bearer " + token } : {})
+  };
+  if (options.integrationKey) headers["X-TorqueDesk-Integration-Key"] = options.integrationKey;
+  if (options.idempotencyKey !== false &&
+      ((method === "POST" && /^\/api\/(?:purchase-orders(?:\/[^/]+\/(?:approve|discard-draft|receive))?|purchasing\/reorder-queue|suppliers(?:\/[^/]+\/lead-time)?|supplier-payments|supplier-returns|sales\/[^/]+\/(?:payments|returns)|cash-closes|service\/jobs\/[^/]+\/(?:parts|invoice)|service\/invoices\/[^/]+\/payments)$/.test(path)) ||
+       (method === "DELETE" && /^\/api\/purchasing\/reorder-queue\/[^/]+$/.test(path)))) {
+    headers["Idempotency-Key"] = typeof options.idempotencyKey === "string"
+      ? options.idempotencyKey
+      : "test-idempotency-" + String(++testIdempotencySequence).padStart(8, "0");
+  }
   const response = await fetch(baseUrl + path, {
     method,
-    headers: {
-      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      ...(token ? { Authorization: "Bearer " + token } : {})
-    },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   return { status: response.status, body: await response.json() };
@@ -98,6 +115,301 @@ function saleEvent(eventId, saleId, productId = "p1", quantity = 2, price = 520)
 test("sync is authenticated", async () => {
   const result = await request("POST", "/api/sync", { events: [saleEvent("event-unauth-01", "sale-unauth")] });
   assert.equal(result.status, 401);
+});
+
+test("website integration returns live jobs, completed work, and retail prices without costs", async () => {
+  const unauthorized = await request("GET", "/api/integrations/website", undefined, undefined, {
+    integrationKey: "wrong-integration-key-1234567890"
+  });
+  assert.equal(unauthorized.status, 401);
+  const missingKey = await request("GET", "/api/integrations/website");
+  assert.equal(missingKey.status, 401);
+
+  const booking = {
+    jobNumber: "SM-WEBSITE-INT-001",
+    ownerName: "Website Integration Customer",
+    phone: "0771234567",
+    bike: "TVS Apache",
+    reg: "WP WEB 1234",
+    service: "Full service",
+    notes: "Check brakes",
+    estimate: 9500,
+    dueAt: Date.now() + 86400000
+  };
+  const created = await request("POST", "/api/integrations/website", { job: booking }, undefined, {
+    integrationKey: WEBSITE_INTEGRATION_KEY
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.synced, true);
+
+  const db = new DatabaseSync(testDatabasePath);
+  try {
+    const ownerId = db.prepare("SELECT id FROM users WHERE username='owner'").get().id;
+    const issuedAt = Date.now();
+    db.prepare("UPDATE jobs SET status='Completed',completed_at=? WHERE id=?").run(issuedAt, booking.jobNumber);
+    db.prepare(`
+      INSERT INTO service_invoices (id,job_id,labour_total,subtotal,tax_total,total,issued_at,issued_by)
+      VALUES ('invoice-website-int-001',?,3000,4000,0,4000,?,?)
+    `).run(booking.jobNumber, issuedAt, ownerId);
+    db.prepare(`
+      INSERT INTO service_invoice_items
+        (id,invoice_id,item_type,description,product_id,quantity,unit_price,unit_cost,line_subtotal,line_total)
+      VALUES ('invoice-item-website-int-001','invoice-website-int-001','part','Engine Oil 10W30','p1',1,1000,410,1000,1000)
+    `).run();
+    db.prepare(`
+      INSERT INTO service_catalog (id,name,unit_price,created_at,updated_at,created_by)
+      VALUES ('website-integration-service','Website integration inspection',2500,?,?,?)
+    `).run(issuedAt, issuedAt, ownerId);
+  } finally {
+    db.close();
+  }
+
+  const snapshot = await request("GET", "/api/integrations/website?job=SM-WEBSITE-INT-001", undefined, undefined, {
+    integrationKey: WEBSITE_INTEGRATION_KEY
+  });
+  assert.equal(snapshot.status, 200);
+  assert.equal(snapshot.body.jobs.length, 1);
+  assert.equal(snapshot.body.jobs[0].posStatus, "Completed");
+  assert.equal(snapshot.body.jobs[0].invoiceTotal, 4000);
+  assert.deepEqual(snapshot.body.jobs[0].invoiceItems.map(item => ({
+    description: item.description, quantity: item.quantity, unitPrice: item.unitPrice
+  })), [{ description: "Engine Oil 10W30", quantity: 1, unitPrice: 1000 }]);
+  assert.equal(Object.hasOwn(snapshot.body.jobs[0].invoiceItems[0], "unit_cost"), false);
+  assert.equal(snapshot.body.products.find(product => product.id === "p1").price, 520);
+  assert.equal(Object.hasOwn(snapshot.body.products[0], "cost"), false);
+  assert.ok(snapshot.body.serviceItems.length > 0);
+  const normalizedRegistration = await request(
+    "GET",
+    "/api/integrations/website?registration=wpweb1234",
+    undefined,
+    undefined,
+    { integrationKey: WEBSITE_INTEGRATION_KEY }
+  );
+  assert.equal(normalizedRegistration.status, 200);
+  assert.equal(normalizedRegistration.body.jobs.length, 1);
+  assert.equal(normalizedRegistration.body.jobs[0].jobNumber, booking.jobNumber);
+  const cleanup = new DatabaseSync(testDatabasePath);
+  try {
+    cleanup.prepare("DELETE FROM service_invoice_items WHERE invoice_id='invoice-website-int-001'").run();
+    cleanup.prepare("DELETE FROM service_invoices WHERE id='invoice-website-int-001'").run();
+    cleanup.prepare("DELETE FROM jobs WHERE id='SM-WEBSITE-INT-001'").run();
+    cleanup.prepare("DELETE FROM vehicles WHERE registration='WP WEB 1234'").run();
+    cleanup.prepare("DELETE FROM service_catalog WHERE id='website-integration-service'").run();
+  } finally {
+    cleanup.close();
+  }
+});
+
+test("HTTPS enforcement ignores forwarded headers unless a trusted proxy is configured", async () => {
+  const startTestServer = async (name, trustProxy) => {
+    const instance = createAppServer({
+      dbPath: join(temporaryDirectory, name),
+      adminPassword: "https-test-password-123",
+      seedProducts: [],
+      requireHttps: true,
+      trustProxy
+    });
+    await new Promise(resolve => instance.server.listen(0, "127.0.0.1", resolve));
+    return instance;
+  };
+  const directServer = await startTestServer("https-required-direct.sqlite3", false);
+  try {
+    const response = await fetch("http://127.0.0.1:" + directServer.server.address().port + "/api/health", {
+      headers: { "X-Forwarded-Proto": "https" }
+    });
+    assert.equal(response.status, 426);
+  } finally {
+    await new Promise(resolve => directServer.server.close(resolve));
+  }
+
+  const proxyServer = await startTestServer("https-required-proxy.sqlite3", true);
+  try {
+    const response = await fetch("http://127.0.0.1:" + proxyServer.server.address().port + "/api/health", {
+      headers: { "X-Forwarded-Proto": "https" }
+    });
+    assert.equal(response.status, 200);
+  } finally {
+    await new Promise(resolve => proxyServer.server.close(resolve));
+  }
+});
+
+test("startup with an empty database never logs the configured owner password", async () => {
+  const dbPath = join(temporaryDirectory, "empty-configured-owner.sqlite3");
+  const password = "configured-owner-secret-7b6e9d";
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../server.mjs", import.meta.url))], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: "",
+      TORQUEDESK_PORT: "0",
+      TORQUEDESK_DB: dbPath,
+      TORQUEDESK_ADMIN_PASSWORD: password
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let output = "";
+  try {
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("Timed out waiting for the server to start.")), 10_000);
+      const onOutput = chunk => {
+        output += chunk.toString();
+        if (output.includes("TorqueDesk listening")) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      };
+      child.stdout.on("data", onOutput);
+      child.stderr.on("data", onOutput);
+      child.once("error", error => {
+        clearTimeout(timeout);
+        reject(error);
+      });
+      child.once("exit", code => {
+        clearTimeout(timeout);
+        reject(new Error("Server exited before startup completed (" + code + ")."));
+      });
+    });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(output.includes(password), false, "configured password leaked to startup logs");
+    const db = new DatabaseSync(dbPath);
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS count FROM users WHERE username='owner'").get().count, 1);
+    } finally {
+      db.close();
+    }
+  } finally {
+    if (child.exitCode === null) {
+      child.kill();
+      await new Promise(resolve => child.once("exit", resolve));
+    }
+  }
+});
+
+test("configured owner password is not returned by database initialization", () => {
+  const dbPath = join(temporaryDirectory, "configured-owner.sqlite3");
+  const password = "audit-only-owner-password-123";
+  assert.equal(initializeDatabase(dbPath, password, []), undefined);
+  const db = new DatabaseSync(dbPath);
+  try {
+    const owner = db.prepare("SELECT password_hash AS passwordHash FROM users WHERE username='owner'").get();
+    assert.ok(owner.passwordHash);
+    assert.equal(owner.passwordHash.includes(password), false);
+  } finally {
+    db.close();
+  }
+});
+
+test("sessions expire and logout revokes the token", async () => {
+  const created = await request("POST", "/api/users", {
+    username: "session-lifecycle-user",
+    displayName: "Session Lifecycle",
+    role: "cashier",
+    password: "session-lifecycle-password"
+  }, ownerToken);
+  assert.equal(created.status, 201);
+  const login = await request("POST", "/api/login", {
+    username: "session-lifecycle-user",
+    password: "session-lifecycle-password"
+  });
+  assert.equal(login.status, 200);
+
+  const logout = await fetch(baseUrl + "/api/session", {
+    method: "DELETE",
+    headers: { Authorization: "Bearer " + login.body.token }
+  });
+  assert.equal(logout.status, 200);
+  assert.equal((await request("GET", "/api/bootstrap", undefined, login.body.token)).status, 401);
+
+  const renewed = await request("POST", "/api/login", {
+    username: "session-lifecycle-user",
+    password: "session-lifecycle-password"
+  });
+  const db = new DatabaseSync(testDatabasePath);
+  try {
+    db.prepare("UPDATE sessions SET expires_at=? WHERE token_hash=?")
+      .run(Date.now() - 1, createHash("sha256").update(renewed.body.token).digest("hex"));
+  } finally {
+    db.close();
+  }
+  assert.equal((await request("GET", "/api/bootstrap", undefined, renewed.body.token)).status, 401);
+});
+
+test("cashier cannot access owner and purchasing APIs directly", async () => {
+  const created = await request("POST", "/api/users", {
+    username: "rbac-matrix-cashier",
+    displayName: "RBAC Matrix Cashier",
+    role: "cashier",
+    password: "rbac-matrix-cashier-password"
+  }, ownerToken);
+  assert.equal(created.status, 201);
+  const login = await request("POST", "/api/login", {
+    username: "rbac-matrix-cashier",
+    password: "rbac-matrix-cashier-password"
+  });
+  assert.equal(login.status, 200);
+
+  for (const path of ["/api/users", "/api/audit-log", "/api/reports", "/api/purchasing", "/api/admin/backup-check"]) {
+    assert.equal((await request("GET", path, undefined, login.body.token)).status, 403, path);
+  }
+  assert.equal((await request("POST", "/api/users", {
+    username: "cashier-created-user",
+    displayName: "Unauthorized",
+    role: "mechanic",
+    password: "cashier-created-password"
+  }, login.body.token)).status, 403);
+});
+
+test("login and search treat SQL injection payloads as data", async () => {
+  const login = await request("POST", "/api/login", {
+    username: "' OR 1=1--",
+    password: "not-a-real-password"
+  });
+  assert.equal(login.status, 401);
+
+  const cashier = await request("POST", "/api/users", {
+    username: "sql-injection-cashier",
+    displayName: "SQL Injection Cashier",
+    role: "cashier",
+    password: "sql-injection-cashier-password"
+  }, ownerToken);
+  assert.equal(cashier.status, 201);
+  const session = await request("POST", "/api/login", {
+    username: "sql-injection-cashier",
+    password: "sql-injection-cashier-password"
+  });
+  const billing = await request(
+    "GET", "/api/billing?search=%27%20OR%201%3D1--", undefined, session.body.token);
+  assert.equal(billing.status, 200);
+  assert.equal(billing.body.sales.length, 0);
+});
+
+test("unauthenticated cross-origin mutation is rejected", async () => {
+  const response = await fetch(baseUrl + "/api/purchase-orders", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://attacker.example" },
+    body: JSON.stringify({ supplierId: "supplier-any", items: [{ productId: "p1", quantity: 1, unitCost: 1 }] })
+  });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("access-control-allow-origin"), null);
+});
+
+test("malformed URLs and oversized or invalid JSON requests get client errors", async () => {
+  const malformedPath = await fetch(baseUrl + "/%ZZ");
+  assert.equal(malformedPath.status, 400);
+
+  const invalidJson = await fetch(baseUrl + "/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{"
+  });
+  assert.equal(invalidJson.status, 400);
+
+  const oversizedJson = await fetch(baseUrl + "/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: '{"padding":"' + "x".repeat(1_000_001) + '"}'
+  });
+  assert.equal(oversizedJson.status, 400);
 });
 
 test("bootstrap returns configured bank-transfer details to billing-capable sessions", async () => {
@@ -297,6 +609,8 @@ test("startup adds WhatsApp delivery tracking to existing service reminders", ()
     assert.ok(columns.has("whatsapp_sent_at"));
     assert.ok(columns.has("whatsapp_message_id"));
     assert.ok(columns.has("whatsapp_last_error"));
+    assert.ok(columns.has("whatsapp_claim_token"));
+    assert.ok(columns.has("whatsapp_claim_until"));
     assert.deepEqual({ ...migrated.prepare(`
       SELECT reminder_sent AS reminderSent,whatsapp_sent_at AS sentAt,
              whatsapp_message_id AS messageId,whatsapp_last_error AS lastError
@@ -364,7 +678,8 @@ test("WhatsApp reminders send the approved template only for consented due-date 
 
     const tracking = db.prepare(`
       SELECT id,reminder_sent AS sent,whatsapp_sent_at AS sentAt,
-             whatsapp_message_id AS messageId,whatsapp_last_error AS lastError
+             whatsapp_message_id AS messageId,whatsapp_last_error AS lastError,
+             whatsapp_claim_token AS claimToken,whatsapp_claim_until AS claimUntil
       FROM service_reminders WHERE id LIKE 'whatsapp-%' ORDER BY id
     `).all();
     assert.equal(tracking.find(row => row.id === "whatsapp-success").sent, 1);
@@ -372,7 +687,40 @@ test("WhatsApp reminders send the approved template only for consented due-date 
     assert.equal(tracking.find(row => row.id === "whatsapp-success").lastError, null);
     assert.equal(tracking.find(row => row.id === "whatsapp-failure").sent, 0);
     assert.match(tracking.find(row => row.id === "whatsapp-failure").lastError, /Template missing/);
+    assert.equal(tracking.every(row => row.claimToken === null && row.claimUntil === null), true);
     assert.equal(db.prepare("SELECT reminder_sent FROM service_reminders WHERE id='whatsapp-no-consent'").get().reminder_sent, 0);
+
+    db.prepare("UPDATE service_reminders SET status='Completed' WHERE id='whatsapp-failure'").run();
+    db.prepare(`
+      UPDATE service_reminders SET reminder_sent=0,whatsapp_sent_at=NULL,whatsapp_message_id=NULL
+      WHERE id='whatsapp-success'
+    `).run();
+    const secondInstanceDb = new DatabaseSync(testDatabasePath);
+    try {
+      let parallelRequests = 0;
+      const parallelOptions = {
+        now: fixedNow,
+        env: {
+          WHATSAPP_ACCESS_TOKEN: "test-token",
+          WHATSAPP_PHONE_NUMBER_ID: "1234567890"
+        },
+        logger: { info() {}, error() {} },
+        fetchImpl: async () => {
+          parallelRequests += 1;
+          await new Promise(resolve => setTimeout(resolve, 25));
+          return new Response(JSON.stringify({ messages: [{ id: "wamid.claimed-once" }] }), { status: 200 });
+        }
+      };
+      const parallelResults = await Promise.all([
+        sendDueWhatsAppServiceReminders(db, parallelOptions),
+        sendDueWhatsAppServiceReminders(secondInstanceDb, parallelOptions)
+      ]);
+      assert.equal(parallelRequests, 1);
+      assert.equal(parallelResults.reduce((sum, result) => sum + result.sent, 0), 1);
+      assert.equal(db.prepare("SELECT reminder_sent FROM service_reminders WHERE id='whatsapp-success'").get().reminder_sent, 1);
+    } finally {
+      secondInstanceDb.close();
+    }
     db.prepare("DELETE FROM service_reminders WHERE id LIKE 'whatsapp-%'").run();
     db.prepare("DELETE FROM vehicles WHERE registration IN ('WP WA 3001','WP WA 3002')").run();
   } finally {
@@ -1730,9 +2078,96 @@ test("low-stock client order list contains part code, name and current stock", a
 
   const removed = await fetch(baseUrl + "/api/purchasing/reorder-queue/p-grn-order-test", {
     method: "DELETE",
-    headers: { Authorization: "Bearer " + ownerToken }
+    headers: { Authorization: "Bearer " + ownerToken, "Idempotency-Key": "test-delete-reorder-001" }
   });
   assert.equal(removed.status, 200);
   const emptyQueue = await request("GET", "/api/purchasing", undefined, ownerToken);
   assert.equal(emptyQueue.body.grnQueue.some(item => item.productId === "p-grn-order-test"), false);
+});
+
+test("financial and purchasing mutation keys replay completed operations without duplicating them", async () => {
+  const event = saleEvent("event-idempotent-payment-001", "sale-idempotent-payment-001", "p1", 2, 520);
+  event.payload.paymentAmount = 200;
+  const saleSync = await request("POST", "/api/sync", { events: [event] }, ownerToken);
+  assert.deepEqual(saleSync.body.synced, [event.eventId]);
+
+  const paymentKey = "test-payment-replay-0001";
+  const paymentBody = { amount: 100, method: "Bank transfer", note: "Idempotency test" };
+  const paymentPath = "/api/sales/" + event.payload.id + "/payments";
+  const [payment, replayedPayment] = await Promise.all([
+    request("POST", paymentPath, paymentBody, ownerToken, { idempotencyKey: paymentKey }),
+    request("POST", paymentPath, paymentBody, ownerToken, { idempotencyKey: paymentKey })
+  ]);
+  assert.equal(payment.status, 201);
+  assert.deepEqual(replayedPayment, payment);
+  const changedPayment = await request("POST", paymentPath,
+    { ...paymentBody, amount: 125 }, ownerToken, { idempotencyKey: paymentKey });
+  assert.equal(changedPayment.status, 409);
+
+  const supplier = await request("POST", "/api/suppliers", {
+    name: "Idempotency test supplier", contactName: "QA", phone: "", email: "", address: "",
+    openingBalance: 0, leadTimeDays: 14
+  }, ownerToken);
+  assert.equal(supplier.status, 201);
+  const orderBody = {
+    supplierId: supplier.body.supplier.id,
+    items: [{ productId: "p1", quantity: 2, unitCost: 410 }],
+    notes: "Idempotency test"
+  };
+  const orderPath = "/api/purchase-orders";
+  const orderKey = "test-order-replay-0001";
+  const [order, replayedOrder] = await Promise.all([
+    request("POST", orderPath, orderBody, ownerToken, { idempotencyKey: orderKey }),
+    request("POST", orderPath, orderBody, ownerToken, { idempotencyKey: orderKey })
+  ]);
+  assert.equal(order.status, 201);
+  assert.deepEqual(replayedOrder, order);
+
+  const missingKey = await request("POST", orderPath,
+    { ...orderBody, notes: "Missing key" }, ownerToken, { idempotencyKey: false });
+  assert.equal(missingKey.status, 400);
+
+  const db = new DatabaseSync(testDatabasePath);
+  try {
+    assert.equal(db.prepare(`
+      SELECT COUNT(*) AS count FROM sale_ledger
+      WHERE sale_id=? AND entry_type='payment'
+    `).get(event.payload.id).count, 2);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM purchase_orders WHERE supplier_id=?")
+      .get(supplier.body.supplier.id).count, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("changing the owner password revokes other sessions without logging the new password", async () => {
+  const otherSession = await request("POST", "/api/login", {
+    username: "owner",
+    password: OWNER_PASSWORD
+  });
+  assert.equal(otherSession.status, 200);
+  const newPassword = "rotated-owner-password-9c281f";
+  const changed = await request("POST", "/api/session/password", {
+    currentPassword: OWNER_PASSWORD,
+    newPassword
+  }, ownerToken);
+  assert.equal(changed.status, 200);
+  assert.equal((await request("GET", "/api/bootstrap", undefined, ownerToken)).status, 200);
+  assert.equal((await request("GET", "/api/bootstrap", undefined, otherSession.body.token)).status, 401);
+  assert.equal((await request("POST", "/api/login", {
+    username: "owner",
+    password: OWNER_PASSWORD
+  })).status, 401);
+  assert.equal((await request("POST", "/api/login", {
+    username: "owner",
+    password: newPassword
+  })).status, 200);
+  const db = new DatabaseSync(testDatabasePath);
+  try {
+    const audit = db.prepare("SELECT details FROM audit_log WHERE action='user.password_changed'").get();
+    assert.ok(audit);
+    assert.equal(audit.details.includes(newPassword), false);
+  } finally {
+    db.close();
+  }
 });
