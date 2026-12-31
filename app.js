@@ -454,7 +454,7 @@
           (columnJobs.length ? columnJobs.map(function (job) {
             const nextStatus = job.status === "Pending" ? "In Progress" : "";
             const statusNote = job.status === "In Progress" ? "Awaiting final bill" : "Ready";
-            return '<article class="job-card"><div class="job-card-top"><span class="job-number">' + escapeHtml(job.id) + '</span><span class="badge ' + getJobBadge(job.status) + '">' + escapeHtml(job.status) + '</span></div><h3>' + escapeHtml(job.customer) + '</h3><div class="job-vehicle">' + escapeHtml(job.vehicle) + '</div><span class="job-reg">' + escapeHtml(job.registration) + '</span><div class="job-meta"><span>Concern</span><strong>' + escapeHtml(job.concern) + '</strong></div><div class="job-meta"><span>Odometer</span><strong>' + Number(job.odometerKm || 0).toLocaleString("en-LK") + ' km</strong></div><div class="job-meta"><span>' + (job.invoice ? "Final bill" : "Est. amount") + '</span><strong>' + money(job.invoice ? job.invoice.total : job.estimate) + '</strong></div><div class="job-meta"><span>Due ' + dateLabel(job.dueAt) + '</span><strong>' + escapeHtml(job.phone) + '</strong></div><div class="job-card-footer"><span class="job-mechanic"><i class="mini-avatar">' + getInitials(job.mechanic) + '</i>' + escapeHtml(job.mechanic) + '</span>' + (nextStatus ? '<button class="job-next" data-action="advance-job" data-id="' + escapeHtml(job.id) + '">Mark ' + nextStatus.toLowerCase() + ' →</button>' : '<span class="badge ' + (job.invoice ? "badge-complete" : "badge-ok") + '">' + statusNote + '</span>') + '</div><button class="job-photo-button" data-action="view-job-estimate" data-id="' + escapeHtml(job.id) + '">View estimated bill</button>' + (canManageServiceItems ? (job.invoice ? '<button class="job-photo-button" data-action="view-service-invoice" data-id="' + escapeHtml(job.id) + '">View final bill</button>' : '<button class="job-photo-button" data-action="service-job-billing" data-id="' + escapeHtml(job.id) + '">Parts &amp; final bill</button>') : "") + (canManageServiceItems && !job.invoice ? '<div class="job-admin-actions"><button class="job-photo-button" data-action="edit-job-card" data-id="' + escapeHtml(job.id) + '">Edit job card</button>' + (!(job.issuedParts || []).length ? '<button class="job-photo-button job-delete-action" data-action="delete-job-card" data-id="' + escapeHtml(job.id) + '">Delete job card</button>' : "") + '</div>' : "") + '<button class="job-photo-button" data-action="job-photos" data-id="' + escapeHtml(job.id) + '">Add / view vehicle photos</button></article>';
+            return '<article class="job-card"><div class="job-card-top"><span class="job-number">' + escapeHtml(job.id) + '</span><span class="badge ' + getJobBadge(job.status) + '">' + escapeHtml(job.status) + '</span></div><h3>' + escapeHtml(job.customer) + '</h3><div class="job-vehicle">' + escapeHtml(job.vehicle) + '</div><span class="job-reg">' + escapeHtml(job.registration) + '</span><div class="job-meta"><span>Concern</span><strong>' + escapeHtml(job.concern) + '</strong></div><div class="job-meta"><span>Odometer</span><strong>' + Number(job.odometerKm || 0).toLocaleString("en-LK") + ' km</strong></div><div class="job-meta"><span>' + (job.invoice ? "Final bill" : "Est. amount") + '</span><strong>' + money(job.invoice ? job.invoice.total : job.estimate) + '</strong></div><div class="job-meta"><span>Due ' + dateLabel(job.dueAt) + '</span><strong>' + escapeHtml(job.phone) + '</strong></div><div class="job-card-footer"><span class="job-mechanic"><i class="mini-avatar">' + getInitials(job.mechanic) + '</i>' + escapeHtml(job.mechanic) + '</span>' + (nextStatus ? '<button class="job-next" data-action="advance-job" data-id="' + escapeHtml(job.id) + '">Mark ' + nextStatus.toLowerCase() + ' →</button>' : '<span class="badge ' + (job.invoice ? "badge-complete" : "badge-ok") + '">' + statusNote + '</span>') + '</div><button class="job-photo-button" data-action="print-service-job-card" data-id="' + escapeHtml(job.id) + '">Print customer job card</button><button class="job-photo-button" data-action="view-job-estimate" data-id="' + escapeHtml(job.id) + '">View estimated bill</button>' + (canManageServiceItems ? (job.invoice ? '<button class="job-photo-button" data-action="view-service-invoice" data-id="' + escapeHtml(job.id) + '">View final bill</button>' : '<button class="job-photo-button" data-action="service-job-billing" data-id="' + escapeHtml(job.id) + '">Parts &amp; final bill</button>') : "") + (canManageServiceItems && !job.invoice ? '<div class="job-admin-actions"><button class="job-photo-button" data-action="edit-job-card" data-id="' + escapeHtml(job.id) + '">Edit job card</button>' + (!(job.issuedParts || []).length ? '<button class="job-photo-button job-delete-action" data-action="delete-job-card" data-id="' + escapeHtml(job.id) + '">Delete job card</button>' : "") + '</div>' : "") + '<button class="job-photo-button" data-action="job-photos" data-id="' + escapeHtml(job.id) + '">Add / view vehicle photos</button></article>';
           }).join("") : '<div class="empty-state">No ' + column.toLowerCase() + ' jobs.</div>') + '</div></section>';
       }).join("") + '</div>';
   }
@@ -862,6 +862,39 @@
     receiptWindow.document.write('<!doctype html><html><head><meta charset="utf-8"><title>' + escapeHtml(invoice.id) + '</title><style>@page{size:80mm auto;margin:3mm}body{width:74mm;margin:0 auto;color:#111;font:12px Arial,sans-serif}h1,p{text-align:center;margin:5px 0}h1{font-size:16px}hr{border:0;border-top:1px dashed #555;margin:8px 0}table{width:100%;border-collapse:collapse}td{padding:4px 0;vertical-align:top}td:last-child{text-align:right;white-space:nowrap}.total{font-weight:bold;font-size:14px}@media print{body{width:74mm}}</style></head><body><h1>Service receipt</h1><p>TorqueDesk</p><hr><p>' + escapeHtml(invoice.id) + '<br>Job ' + escapeHtml(invoice.jobId) + '<br>' + escapeHtml(new Date(invoice.issuedAt).toLocaleString()) + '<br>' + escapeHtml(invoice.customer) + '<br>' + escapeHtml(invoice.registration) + '</p><hr><table>' + rows + '</table><hr><table>' + taxRows + '<tr><td>Total</td><td>' + money(invoice.total) + '</td></tr><tr><td>Paid</td><td>' + money(invoice.paidAmount) + '</td></tr><tr class="total"><td>Balance due</td><td>' + money(invoice.balanceDue) + '</td></tr></table><hr><p>Thank you</p></body></html>');
     receiptWindow.document.close();
     setTimeout(function () { receiptWindow.focus(); receiptWindow.print(); }, 250);
+  }
+
+  function printServiceJobCard(job) {
+    const printWindow = openPrintWindow("Job card " + job.id, "receipt", "width=420,height=700");
+    if (!printWindow) {
+      showToast("Allow pop-ups to print the customer job card.");
+      return;
+    }
+    printWindow.opener = null;
+    const estimateRows = (job.estimateItems || []).map(function (item) {
+      return "<tr><td>" + escapeHtml(item.name) + " × " + Number(item.quantity) +
+        "</td><td>" + money(Number(item.quantity) * Number(item.unitPrice)) + "</td></tr>";
+    }).join("");
+    const createdAt = new Date(job.createdAt);
+    const dueAt = new Date(job.dueAt);
+    const createdText = Number.isNaN(createdAt.getTime()) ? "Not recorded" : createdAt.toLocaleString("en-LK");
+    const dueText = Number.isNaN(dueAt.getTime()) ? "To be confirmed" : dueAt.toLocaleDateString("en-LK");
+    const estimateText = Number(job.estimate) > 0 ? money(job.estimate) : "To be confirmed";
+    printWindow.document.write('<!doctype html><html><head><meta charset="utf-8"><title>Job card ' +
+      escapeHtml(job.id) + '</title><style>@page{size:80mm auto;margin:3mm}*{box-sizing:border-box}body{width:74mm;margin:0 auto;color:#111;font:12px Arial,sans-serif}h1,p{text-align:center;margin:5px 0}h1{font-size:16px}.job-id{margin:10px 0;padding:9px 4px;border:1px solid #333;text-align:center}.job-id span{display:block;font-size:10px}.job-id strong{display:block;margin-top:3px;font-size:19px;overflow-wrap:anywhere}hr{border:0;border-top:1px dashed #555;margin:8px 0}.details{width:100%;border-collapse:collapse}.details td{padding:3px 0;vertical-align:top}.details td:first-child{width:34%;color:#555}.details td:last-child{font-weight:bold;overflow-wrap:anywhere}.items{width:100%;margin-top:7px;border-collapse:collapse}.items td{padding:4px 0;vertical-align:top}.items td:last-child{text-align:right;white-space:nowrap}.total{font-size:14px;font-weight:bold}.muted{font-size:10px;color:#555;line-height:1.4}footer{margin-top:8px;text-align:center;font-size:10px;line-height:1.4}@media print{body{width:74mm}}</style></head><body><h1>Customer job card</h1><p>Sachintha Motors</p><div class="job-id"><span>YOUR JOB NUMBER</span><strong>' +
+      escapeHtml(job.id) + '</strong></div><p class="muted">Keep this number to check your service status.</p><hr><table class="details"><tr><td>Customer</td><td>' +
+      escapeHtml(job.customer) + '</td></tr><tr><td>Phone</td><td>' + escapeHtml(job.phone) +
+      '</td></tr><tr><td>Vehicle</td><td>' + escapeHtml(job.vehicle) + '</td></tr><tr><td>Registration</td><td>' +
+      escapeHtml(job.registration) + '</td></tr><tr><td>Odometer</td><td>' +
+      Number(job.odometerKm || 0).toLocaleString("en-LK") + ' km</td></tr><tr><td>Received</td><td>' +
+      escapeHtml(createdText) + '</td></tr><tr><td>Expected date</td><td>' + escapeHtml(dueText) +
+      '</td></tr><tr><td>Status</td><td>' + escapeHtml(job.status) + '</td></tr><tr><td>Estimate</td><td>' +
+      escapeHtml(estimateText) + '</td></tr></table><hr><strong>Requested work</strong><p>' +
+      escapeHtml(job.concern || "To be confirmed") + '</p>' +
+      (estimateRows ? '<table class="items">' + estimateRows + '</table>' : "") +
+      '<hr><footer>Thank you for choosing Sachintha Motors.<br>Keep this slip for your records.</footer></body></html>');
+    printWindow.document.close();
+    setTimeout(function () { printWindow.focus(); printWindow.print(); }, 250);
   }
 
   function printPurchaseOrder(order) {
@@ -3600,6 +3633,7 @@
       "save-service-job-mechanic": ["owner", "supervisor"],
       "create-service-invoice": ["owner", "supervisor"],
       "view-service-invoice": ["owner", "supervisor"],
+      "print-service-job-card": ["owner", "supervisor", "mechanic"],
       "print-service-invoice": ["owner", "cashier", "supervisor"],
       "collect-service-payment": ["owner", "cashier"],
       "advance-job": ["owner", "supervisor", "mechanic"],
@@ -3741,6 +3775,11 @@
     if (action === "view-service-invoice") {
       const job = state.data.jobs.find(function (item) { return item.id === id; });
       if (job && job.invoice) viewServiceInvoiceModal(job.invoice, job);
+      return;
+    }
+    if (action === "print-service-job-card") {
+      const job = state.data.jobs.find(function (item) { return item.id === id; });
+      if (job) printServiceJobCard(job);
       return;
     }
     if (action === "print-service-invoice") {
